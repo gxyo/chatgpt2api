@@ -91,6 +91,15 @@ OAUTH_TRANSIENT_STATUSES = ("status=429", "status=500", "status=502", "status=50
 # 正常情况下 authorize 到 callback 只要 1-2 秒，给到 10 秒已经足够看出是被弹回了注册页。
 OAUTH_REAUTHORIZE_TIMEOUT = 20_000
 OAUTH_REAUTHORIZE_WAIT = 10_000
+# 2026-12 起，platform 注册出来的新号没有 ChatGPT 工作空间：token 能换到，但
+# chatgpt.com/backend-api/me 一直 503 "Unable to determine workspace access"，号池
+# 刷新随即把它当坏号删掉。用注册时留下的 auth.openai.com 会话在同一个浏览器里登录
+# 一次 chatgpt.com 就会创建空间，之后 platform token（以及 refresh_token 换出来的
+# 新 token）都能正常访问。
+CHATGPT_LOGIN_URL = "https://chatgpt.com/auth/login"
+CHATGPT_WORKSPACE_TIMEOUT_SECS = 90
+CHATGPT_WORKSPACE_VERIFY_ATTEMPTS = 20
+CHATGPT_WORKSPACE_VERIFY_INTERVAL_MS = 2000
 
 
 class IdentityVerificationRequired(RuntimeError):
@@ -968,6 +977,121 @@ async def _probe_platform_session(context) -> str:
     return f"平台会话探测: status={response.status}, 平台已登录={logged_in}"
 
 
+async def _first_visible(page, selector: str):
+    """返回第一个可见的匹配元素；没有就返回 None。"""
+    locator = page.locator(selector)
+    try:
+        count = await locator.count()
+    except Exception:
+        return None
+    for position in range(count):
+        try:
+            item = locator.nth(position)
+            if await item.is_visible():
+                return item
+        except Exception:
+            continue
+    return None
+
+
+async def _click_login_continue(page) -> bool:
+    """点 chatgpt.com 登录页上的 Continue，避开 "Continue with Google/Apple/phone"。"""
+    try:
+        await page.get_by_role("button", name="Continue", exact=True).click(timeout=5000)
+        return True
+    except Exception:
+        pass
+    for selector in ('button[type="submit"]',):
+        try:
+            locator = page.locator(selector).first
+            if await locator.is_visible():
+                await locator.click(timeout=5000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _warmup_chatgpt_workspace(
+    page, context, index: int, email: str, password: str, access_token: str,
+) -> None:
+    """注册完成后登录 chatgpt.com，创建这个账号的 ChatGPT 工作空间。
+
+    上游从 2026-12 起不再为 platform 注册的新号自动建工作空间，表现是 token 正常、
+    但 /backend-api/me 返回 503 "Unable to determine workspace access"。注册浏览器
+    里还留着 auth.openai.com 的会话，导航到 chatgpt.com/auth/login 后只要补一次
+    邮箱（密码流程的号会自动 SSO 进去）就能完成登录并建好工作空间。
+
+    创建成功后 platform token 立即可用，之后用 refresh_token 换出来的新 token 也一样；
+    所以这里不需要更换 token，只要等 /backend-api/me 变成 200。
+    """
+    # 注册阶段的万用路由会把 authorize 里的 code_challenge 改写成我们自己的，
+    # chatgpt.com 自己的 PKCE 兑换会对不上；进入登录前先摘掉。
+    try:
+        await page.unroute(OAUTH_ROUTE_PATTERN)
+    except Exception:
+        pass
+
+    step(index, "初始化 ChatGPT 工作空间")
+    try:
+        await page.goto(CHATGPT_LOGIN_URL, wait_until="domcontentloaded", timeout=REGISTER_TIMEOUT)
+    except Exception as error:
+        raise RuntimeError(f"打开 chatgpt.com 登录页失败: {error}") from error
+
+    deadline = time.monotonic() + CHATGPT_WORKSPACE_TIMEOUT_SECS
+    email_filled = False
+    password_filled = False
+    while time.monotonic() < deadline:
+        await page.wait_for_timeout(1500)
+        current = page.url
+        parsed = urlparse(current)
+        if (
+            parsed.netloc == "chatgpt.com"
+            and not parsed.path.startswith("/auth/")
+            and not parsed.path.startswith("/api/auth/")
+        ):
+            break
+        if "email-verification" in current and password and not password_filled:
+            try:
+                await page.get_by_text("Continue with password", exact=True).first.click(timeout=3000)
+                await page.wait_for_timeout(1500)
+            except Exception:
+                pass
+            continue
+        if not email_filled:
+            field = await _first_visible(page, 'input[name="email"], input[type="email"], input[id="email"], input[id="username"]')
+            if field is not None:
+                await field.fill(email)
+                email_filled = await _click_login_continue(page)
+                continue
+        if not password_filled and password:
+            field = await _first_visible(page, PASSWORD_INPUT_SELECTOR)
+            if field is not None:
+                await field.fill(password)
+                password_filled = await _click_login_continue(page)
+                continue
+
+    status: Any = None
+    for _ in range(CHATGPT_WORKSPACE_VERIFY_ATTEMPTS):
+        try:
+            response = await context.request.get(
+                "https://chatgpt.com/backend-api/me",
+                headers={"accept": "application/json", "authorization": f"Bearer {access_token}"},
+                fail_on_status_code=False,
+                timeout=20_000,
+            )
+            status = response.status
+            if status == 200:
+                step(index, "ChatGPT 工作空间已就绪")
+                return
+        except Exception as error:
+            status = f"error: {error}"
+        await page.wait_for_timeout(CHATGPT_WORKSPACE_VERIFY_INTERVAL_MS)
+    raise RuntimeError(
+        f"ChatGPT 工作空间初始化失败: /backend-api/me status={status}, url={page.url[:160]}"
+    )
+
+
 def _is_transient_exchange_error(error: Exception) -> bool:
     """Retry network hiccups and 429/5xx, but never a deterministic 4xx like invalid_grant."""
     message = str(error)
@@ -1563,6 +1687,14 @@ async def _browser_register_flow(
     if not tokens or not tokens.get("access_token"):
         raise RuntimeError("OAuth token 交换返回数据缺少 access_token")
 
+    access_token = str(tokens.get("access_token") or "").strip()
+    # 没有 ChatGPT 工作空间的号在号池里是废号（/backend-api/me 会一直 503），
+    # 必须在浏览器关闭前补上这一步；失败就整次注册算失败，别把死号存进号池。
+    await _warmup_chatgpt_workspace(
+        page, context, index, email,
+        password if password_set else "", access_token,
+    )
+
     # 成功路径也要留一行：日志页只记失败，但对照「成功那批用的是哪份 verifier、
     # code 从哪条路捕获」正是判断失败根因的关键。
     step(
@@ -1576,7 +1708,7 @@ async def _browser_register_flow(
     return {
         "email": email,
         "password": password if password_set else "",
-        "access_token": str(tokens.get("access_token") or "").strip(),
+        "access_token": access_token,
         "refresh_token": str(tokens.get("refresh_token") or "").strip(),
         "id_token": str(tokens.get("id_token") or "").strip(),
         "source_type": "web",
