@@ -11,7 +11,7 @@ import string
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable
-from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse
 
 from curl_cffi import requests as curl_requests
 
@@ -1479,6 +1479,38 @@ async def _run_signup_state_machine(
     raise RuntimeError(f"注册流程步骤过多, url={page.url}, body={body}")
 
 
+def _playwright_proxy_config(proxy: str) -> dict[str, str] | None:
+    """把 ``http://user:pass@host:port`` 拆成 Playwright 的 proxy 结构。
+
+    Chromium 的 ``--proxy-server`` 只接受 host:port，不认 URL 里的用户名密码，
+    所以必须拆成 username / password 分别传，否则带认证的代理会直接连不上。
+    ``socks5h`` 退回 ``socks5``（Chromium 只认后者，且本来就是远端解析）。
+    """
+    raw = str(proxy or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    parsed = urlparse(raw)
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return None
+    scheme = (parsed.scheme or "http").lower()
+    if scheme in ("socks", "socks5h"):
+        scheme = "socks5"
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    server = f"{scheme}://{hostname}"
+    if parsed.port:
+        server += f":{parsed.port}"
+    config: dict[str, str] = {"server": server}
+    if parsed.username:
+        config["username"] = unquote(parsed.username)
+    if parsed.password:
+        config["password"] = unquote(parsed.password)
+    return config
+
+
 async def _async_register(index: int, proxy: str) -> dict:
     from playwright.async_api import async_playwright
 
@@ -1494,8 +1526,9 @@ async def _async_register(index: int, proxy: str) -> dict:
                 "--disable-gpu",
             ],
         }
-        if proxy:
-            launch_args["proxy"] = {"server": proxy}
+        proxy_config = _playwright_proxy_config(proxy)
+        if proxy_config:
+            launch_args["proxy"] = proxy_config
         browser = await pw.chromium.launch(**launch_args)
         try:
             context = await browser.new_context(
