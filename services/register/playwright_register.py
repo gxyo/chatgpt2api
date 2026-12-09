@@ -954,7 +954,11 @@ async def _submit_password(page, index: int, password: str) -> bool:
         body = await _page_debug_info(page)
         raise RuntimeError(f"未找到密码输入框, url={page.url}, body={body}")
     await password_input.fill(password)
-    await page.locator(SUBMIT_BUTTON_SELECTOR).first.click()
+    try:
+        await page.locator(SUBMIT_BUTTON_SELECTOR).first.click(timeout=15_000)
+    except Exception:
+        await _raise_if_cloudflare(page, index, "提交密码时")
+        raise
 
     deadline = asyncio.get_running_loop().time() + 15
     while True:
@@ -992,7 +996,11 @@ async def _submit_otp(page, index: int, mailbox: dict) -> None:
     else:
         await code_inputs.first.fill(code)
 
-    await page.locator(SUBMIT_BUTTON_SELECTOR).first.click()
+    try:
+        await page.locator(SUBMIT_BUTTON_SELECTOR).first.click(timeout=15_000)
+    except Exception:
+        await _raise_if_cloudflare(page, index, "提交验证码时")
+        raise
     try:
         await code_inputs.first.wait_for(state="hidden", timeout=15_000)
     except Exception:
@@ -1626,7 +1634,12 @@ async def _browser_register_flow(
     await email_input.fill(email)
 
     continue_btn = page.locator('button[type="submit"], button:has-text("Continue"), button:has-text("继续")').first
-    await continue_btn.click()
+    try:
+        await continue_btn.click(timeout=15_000)
+    except Exception:
+        # 挑战页会盖住按钮，点击等到超时；认出来交给任务层重试。
+        await _raise_if_cloudflare(page, index, "提交邮箱时")
+        raise
     await page.wait_for_timeout(5000)
 
     step(index, f"点击继续后页面: {page.url}")
