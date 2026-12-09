@@ -17,6 +17,7 @@ from curl_cffi import requests as curl_requests
 
 from services.register import mail_provider
 from services.register.openai_register import (
+    CloudflareChallengeError,
     _mailbox_domain,
     config,
     log,
@@ -100,6 +101,17 @@ CHATGPT_LOGIN_URL = "https://chatgpt.com/auth/login"
 CHATGPT_WORKSPACE_TIMEOUT_SECS = 90
 CHATGPT_WORKSPACE_VERIFY_ATTEMPTS = 20
 CHATGPT_WORKSPACE_VERIFY_INTERVAL_MS = 2000
+# Cloudflare 的人机验证页（"Performing security verification" / "Just a moment..."）。
+# 命中后不要当成「选择器找不到」——那是出口 IP 被风控，换浏览器重试才可能过。
+CLOUDFLARE_CHALLENGE_MARKERS = (
+    "performing security verification",
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "verify you are human",
+)
+# 挑战页偶尔会在 10 秒左右自动通过；给这么长的原地等待，过后再刷新/重试。
+CLOUDFLARE_CHALLENGE_WAIT_MS = 20_000
 
 
 class IdentityVerificationRequired(RuntimeError):
@@ -815,7 +827,32 @@ async def _page_rejects_password_signup(page) -> bool:
     return PASSWORD_REJECTION_TEXT in body.lower()
 
 
-async def _wait_for_signup_step(page, captured_code: list[str], timeout_ms: int = SIGNUP_STEP_TIMEOUT) -> str:
+async def _is_cloudflare_challenge(page) -> bool:
+    """判断当前页面是不是 Cloudflare 人机验证页。"""
+    try:
+        title = (await page.title() or "").strip().lower()
+    except Exception:
+        title = ""
+    if "just a moment" in title or "attention required" in title:
+        return True
+    try:
+        body = (await page.inner_text("body", timeout=3000))[:800].lower()
+    except Exception:
+        return False
+    return any(marker in body for marker in CLOUDFLARE_CHALLENGE_MARKERS)
+
+
+async def _raise_if_cloudflare(page, index: int, stage: str) -> None:
+    """如果当前停在 Cloudflare 验证页，抛出可重试的 CloudflareChallengeError。"""
+    if not await _is_cloudflare_challenge(page):
+        return
+    step(index, f"{stage}被 Cloudflare 人机验证拦截（出口 IP 被风控）", "yellow")
+    raise CloudflareChallengeError(
+        f"{stage}被 Cloudflare 人机验证拦截（出口 IP 被风控，需换代理或稍后重试）"
+    )
+
+
+async def _wait_for_signup_step(page, captured_code: list[str], index: int = 0, timeout_ms: int = SIGNUP_STEP_TIMEOUT) -> str:
     deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
     while True:
         if captured_code:
@@ -844,6 +881,7 @@ async def _wait_for_signup_step(page, captured_code: list[str], timeout_ms: int 
             return "otp"
 
         if asyncio.get_running_loop().time() >= deadline:
+            await _raise_if_cloudflare(page, index, "注册流程")
             body = await _page_debug_info(page)
             raise RuntimeError(f"无法识别注册流程页面, url={page.url}, body={body}")
         await page.wait_for_timeout(250)
@@ -875,6 +913,7 @@ async def _return_to_otp_signup(page, index: int) -> None:
     try:
         await page.locator(OTP_INPUT_SELECTOR).first.wait_for(state="visible", timeout=15_000)
     except Exception:
+        await _raise_if_cloudflare(page, index, "验证码页面")
         body = await _page_debug_info(page)
         raise RuntimeError(
             f"密码注册被 OpenAI 拒绝，且无法切回一次性验证码注册, url={page.url}, body={body}"
@@ -911,6 +950,7 @@ async def _submit_password(page, index: int, password: str) -> bool:
     try:
         await password_input.wait_for(state="visible", timeout=15_000)
     except Exception:
+        await _raise_if_cloudflare(page, index, "密码页面")
         body = await _page_debug_info(page)
         raise RuntimeError(f"未找到密码输入框, url={page.url}, body={body}")
     await password_input.fill(password)
@@ -941,6 +981,7 @@ async def _submit_otp(page, index: int, mailbox: dict) -> None:
     try:
         await code_inputs.first.wait_for(state="visible", timeout=15_000)
     except Exception:
+        await _raise_if_cloudflare(page, index, "验证码页面")
         body = await _page_debug_info(page)
         raise RuntimeError(f"未找到验证码输入框, url={page.url}, body={body}")
 
@@ -1072,7 +1113,14 @@ async def _warmup_chatgpt_workspace(
                 continue
 
     status: Any = None
+    challenged = 0
     for _ in range(CHATGPT_WORKSPACE_VERIFY_ATTEMPTS):
+        if await _is_cloudflare_challenge(page):
+            challenged += 1
+            if challenged >= 3:
+                await _raise_if_cloudflare(page, index, "ChatGPT 登录")
+            await page.wait_for_timeout(5000)
+            continue
         try:
             response = await context.request.get(
                 "https://chatgpt.com/backend-api/me",
@@ -1380,11 +1428,12 @@ async def _run_signup_state_machine(
     identity_attempted = False
 
     for _ in range(8):
-        state = await _wait_for_signup_step(page, captured_code)
+        state = await _wait_for_signup_step(page, captured_code, index)
         if state == "complete":
             return password_set
         if state == "password":
             if password_attempted:
+                await _raise_if_cloudflare(page, index, "提交密码后")
                 body = await _page_debug_info(page)
                 raise RuntimeError(f"提交密码后页面未继续, url={page.url}, body={body}")
             password_attempted = True
@@ -1395,6 +1444,7 @@ async def _run_signup_state_machine(
             if not password_attempted and not otp_submitted and await _switch_to_password_if_offered(page, index):
                 continue
             if otp_submitted:
+                await _raise_if_cloudflare(page, index, "提交验证码后")
                 body = await _page_debug_info(page)
                 raise RuntimeError(f"提交验证码后页面未继续, url={page.url}, body={body}")
             await _submit_otp(page, index, mailbox)
@@ -1402,6 +1452,7 @@ async def _run_signup_state_machine(
             continue
         if state == "profile":
             if profile_submitted:
+                await _raise_if_cloudflare(page, index, "提交账号资料后")
                 body = await _page_debug_info(page)
                 raise RuntimeError(f"提交账号资料后页面未继续, url={page.url}, body={body}")
             step(index, "填写账号信息")
@@ -1555,12 +1606,21 @@ async def _browser_register_flow(
             await email_input.wait_for(state="visible", timeout=15_000)
             break
         except Exception:
+            if await _is_cloudflare_challenge(page):
+                # 验证页有时候 10 秒左右会自己过，先原地等，别急着刷新。
+                step(index, f"遇到 Cloudflare 人机验证，等待自动通过 ({attempt + 1}/3)", "yellow")
+                try:
+                    await email_input.wait_for(state="visible", timeout=CLOUDFLARE_CHALLENGE_WAIT_MS)
+                    break
+                except Exception:
+                    pass
             if attempt < 2:
                 step(index, f"邮箱输入框未出现，刷新页面重试 ({attempt + 1}/2)")
                 await page.reload(wait_until="domcontentloaded", timeout=REGISTER_TIMEOUT)
                 await page.wait_for_timeout(3000)
                 email_input = page.locator('input[name="email"], input[type="email"], input[id="email"], input[id="username"]').first
             else:
+                await _raise_if_cloudflare(page, index, "注册页")
                 body = await _page_debug_info(page)
                 raise RuntimeError(f"未找到邮箱输入框, url={page.url}, body={body}")
     await email_input.fill(email)
@@ -1819,6 +1879,7 @@ async def _fill_profile(page, name: str, age: str, index: int) -> None:
             step(index, f"已填写生日: {birthdate}")
 
     if not age_filled:
+        await _raise_if_cloudflare(page, index, "资料页面")
         body = await _page_debug_info(page)
         raise RuntimeError(f"未找到可填写的年龄或生日控件, url={page.url}, body={body}")
 

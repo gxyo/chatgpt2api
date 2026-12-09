@@ -67,6 +67,15 @@ stats_lock = threading.Lock()
 stats = {"done": 0, "success": 0, "fail": 0, "start_time": 0.0}
 register_log_sink = None
 
+
+class CloudflareChallengeError(RuntimeError):
+    """浏览器被 Cloudflare 人机验证拦住（当前出口 IP 被风控）。
+
+    单独成类，是为了让任务层能识别「这次失败不值得当成坏邮箱/坏流程」：
+    换一个浏览器和邮箱重试往往能过。真正的修复是换一个干净的出口 IP（代理）。
+    """
+
+
 common_headers = {
     "accept": "application/json",
     "accept-language": "en-US,en;q=0.9",

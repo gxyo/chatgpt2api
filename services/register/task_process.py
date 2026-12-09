@@ -36,6 +36,13 @@ KILL_REAP_TIMEOUT_SECONDS = 30
 # 父进程留存的输出尾部行数：超时和崩溃时子进程没机会回传 detail，这些就是唯一线索。
 TASK_LOG_TAIL_LINES = 200
 _CONFIG_KEYS = ("mail", "proxy", "total", "threads", "engine", "domain_cooldown")
+# Cloudflare 人机验证是概率性的：同一个出口 IP 上，换一个浏览器和邮箱重试往往能过。
+# 默认最多再试 2 次，退避 30s / 60s，顺便给出口 IP 一个冷却窗口。可用环境变量覆盖：
+#   CHATGPT2API_CF_RETRIES=0 关闭重试；CHATGPT2API_CF_RETRY_BACKOFF=60 调大退避。
+CLOUDFLARE_RETRY_ATTEMPTS = max(0, int(os.environ.get("CHATGPT2API_CF_RETRIES", "2") or 0))
+CLOUDFLARE_RETRY_BACKOFF_SECONDS = max(
+    0, int(os.environ.get("CHATGPT2API_CF_RETRY_BACKOFF", "30") or 0)
+)
 
 # 子进程里指向真正的 stdout（fd 1）。模块级是因为日志 sink 是个回调。
 _protocol_stream: Any = None
@@ -296,7 +303,22 @@ def _run_registration(index: int) -> dict[str, Any]:
     if engine == "playwright":
         from services.register.playwright_register import register as playwright_register
 
-        return playwright_register(index, openai_register.config["proxy"])
+        attempts = CLOUDFLARE_RETRY_ATTEMPTS + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return playwright_register(index, openai_register.config["proxy"])
+            except openai_register.CloudflareChallengeError:
+                if attempt >= attempts:
+                    raise
+                delay = CLOUDFLARE_RETRY_BACKOFF_SECONDS * attempt
+                openai_register.step(
+                    index,
+                    f"Cloudflare 验证拦截，{delay}s 后换邮箱重试 "
+                    f"({attempt}/{CLOUDFLARE_RETRY_ATTEMPTS})",
+                    "yellow",
+                )
+                time.sleep(delay)
+        raise RuntimeError("Cloudflare 重试逻辑异常退出")
     registrar = openai_register.PlatformRegistrar(openai_register.config["proxy"])
     try:
         return registrar.register(index)
