@@ -1479,6 +1479,28 @@ async def _run_signup_state_machine(
     raise RuntimeError(f"注册流程步骤过多, url={page.url}, body={body}")
 
 
+def _egress_timezone(proxy: str) -> str:
+    """查出口 IP 的时区，让浏览器时区和 IP 一致（云服务器的 Asia/Shanghai 很扎眼）。
+
+    可用 ``CHATGPT2API_BROWSER_TIMEZONE`` 强制指定；查不到就返回空串，
+    调用方沿用系统默认时区。走同一条代理查，保证和浏览器看到的是同一个出口。
+    """
+    forced = str(os.environ.get("CHATGPT2API_BROWSER_TIMEZONE") or "").strip()
+    if forced:
+        return forced
+    session_kwargs: dict[str, Any] = {"impersonate": "chrome", "verify": False, "timeout": 8}
+    if proxy:
+        session_kwargs["proxy"] = proxy
+    try:
+        session = curl_requests.Session(**session_kwargs)
+        response = session.get("https://ipinfo.io/json")
+        if response.status_code == 200:
+            return str(response.json().get("timezone") or "").strip()
+    except Exception:
+        return ""
+    return ""
+
+
 def _playwright_proxy_config(proxy: str) -> dict[str, str] | None:
     """把 ``http://user:pass@host:port`` 拆成 Playwright 的 proxy 结构。
 
@@ -1529,17 +1551,23 @@ async def _async_register(index: int, proxy: str) -> dict:
         proxy_config = _playwright_proxy_config(proxy)
         if proxy_config:
             launch_args["proxy"] = proxy_config
+            # 只记 host:port，别把代理凭据写进日志。
+            step(index, f"使用注册代理: {proxy_config['server']}")
         browser = await pw.chromium.launch(**launch_args)
         try:
-            context = await browser.new_context(
-                viewport={"width": 1920, "height": 1080},
-                user_agent=(
+            context_kwargs: dict[str, Any] = {
+                "viewport": {"width": 1920, "height": 1080},
+                "user_agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/145.0.0.0 Safari/537.36"
                 ),
-                locale="en-US",
-            )
+                "locale": "en-US",
+            }
+            timezone_id = await asyncio.to_thread(_egress_timezone, proxy)
+            if timezone_id:
+                context_kwargs["timezone_id"] = timezone_id
+            context = await browser.new_context(**context_kwargs)
             await context.add_init_script("""
                 Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             """)
