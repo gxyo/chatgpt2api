@@ -269,7 +269,7 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertEqual(failure.code, "content_policy_violation")
         self.assertEqual(accounts.selected_image_tokens, ["token-a"])
 
-    def test_unsupported_app_response_returns_immediately_without_switching_account(self):
+    def test_unsupported_app_response_retries_accounts_before_failing(self):
         def stream_fn(backend, request, index=1, total=1):
             raise conversation.ImageUnsupportedAppResponseError(
                 conversation.UNSUPPORTED_APP_RESPONSE_MESSAGE,
@@ -277,21 +277,23 @@ class GenerationRetryTests(unittest.TestCase):
             )
             yield  # pragma: no cover
 
-        failure, accounts = self._run_expecting_error(["token-a", "token-b"], stream_fn, 3)
+        tokens = ["token-a", "token-b", "token-c", "token-d"]
+        failure, accounts = self._run_expecting_error(tokens, stream_fn, 3)
 
         self.assertEqual(failure.code, conversation.UNSUPPORTED_APP_RESPONSE_CODE)
-        # 提示词问题换号解决不了：只试第一个号，不记失败，直接收尾。
-        self.assertEqual(accounts.selected_image_tokens, ["token-a"])
+        # 每个号都回了应用/文本响应：按配置重试到次数用尽，才把原文返回给用户。
+        self.assertEqual(accounts.selected_image_tokens, tokens)
+        # 不是账号故障：这些号不记失败，只把槽位还回去。
         self.assertEqual(accounts.image_results, [])
-        self.assertEqual(accounts.released_slots, ["token-a"])
+        self.assertEqual(accounts.released_slots, tokens)
         self.assertEqual(
             [item["outcome"] for item in failure.image_diagnostics["attempts"]],
-            ["unsupported_app_response"],
+            ["unsupported_app_response"] * 4,
         )
-        self.assertEqual(failure.image_diagnostics["generation_retry_count"], 0)
+        self.assertEqual(failure.image_diagnostics["generation_retry_count"], 3)
         self.assertEqual(failure.image_diagnostics["retry_stopped"], "unsupported_app_response")
 
-    def test_unsupported_app_response_ignores_configured_retry_count(self):
+    def test_unsupported_app_response_honors_configured_retry_count(self):
         def stream_fn(backend, request, index=1, total=1):
             raise conversation.ImageUnsupportedAppResponseError(
                 conversation.UNSUPPORTED_APP_RESPONSE_MESSAGE,
@@ -300,15 +302,16 @@ class GenerationRetryTests(unittest.TestCase):
             yield  # pragma: no cover
 
         failure, accounts = self._run_expecting_error(
-            ["token-a", "token-b", "token-c"], stream_fn, 3,
+            ["token-a", "token-b", "token-c", "token-d"], stream_fn, 2,
         )
 
-        # 即使设置页里配了 3 次重试，也不会拿其它号再试。
-        self.assertEqual(accounts.selected_image_tokens, ["token-a"])
-        self.assertEqual(failure.image_diagnostics["generation_retry_limit"], 3)
+        # 配置 2 次重试 = 最多 3 次尝试。
+        self.assertEqual(accounts.selected_image_tokens, ["token-a", "token-b", "token-c"])
+        self.assertEqual(failure.image_diagnostics["generation_retry_limit"], 2)
+        self.assertEqual(failure.image_diagnostics["generation_retry_count"], 2)
         self.assertEqual(failure.image_diagnostics["retry_stopped"], "unsupported_app_response")
 
-    def test_unsupported_app_response_refusal_does_not_switch_account(self):
+    def test_unsupported_app_response_refusal_switches_account_and_succeeds(self):
         refusal = (
             "当前聊天中我无法直接生成图片，但可以先为你整理好适用于图像生成工具的最终提示词。"
         )
@@ -322,13 +325,13 @@ class GenerationRetryTests(unittest.TestCase):
                 return
             yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=[{"url": "ok"}])
 
-        failure, accounts = self._run_expecting_error(["token-a", "token-b"], stream_fn, 3)
+        outputs, accounts = self._run(["token-a", "token-b"], stream_fn, 3)
 
-        self.assertEqual(failure.code, "unsupported_app_response")
-        self.assertEqual(accounts.selected_image_tokens, ["token-a"])
-        self.assertEqual(accounts.image_results, [])
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertEqual(accounts.selected_image_tokens, ["token-a", "token-b"])
+        self.assertEqual(accounts.image_results, [("token-b", True)])
 
-    def test_unsupported_app_message_keeps_upstream_text_without_retry(self):
+    def test_unsupported_app_message_keeps_upstream_text_after_retries(self):
         refusal = (
             "当前聊天中我无法直接生成图片，但可以先为你整理好适用于图像生成工具的最终提示词。"
         )
@@ -339,22 +342,25 @@ class GenerationRetryTests(unittest.TestCase):
                 text=refusal, conversation_id="conv-refusal",
             )
 
-        failure, accounts = self._run_expecting_error(["token-a", "token-b"], stream_fn, 3)
+        tokens = ["token-a", "token-b", "token-c", "token-d"]
+        failure, accounts = self._run_expecting_error(tokens, stream_fn, 3)
 
         self.assertEqual(failure.code, "unsupported_app_response")
         self.assertEqual(str(failure), conversation.UNSUPPORTED_APP_RESPONSE_MESSAGE)
-        self.assertEqual(accounts.selected_image_tokens, ["token-a"])
+        self.assertEqual(accounts.selected_image_tokens, tokens)
         self.assertEqual(accounts.image_results, [])
-        self.assertEqual(accounts.released_slots, ["token-a"])
+        self.assertEqual(accounts.released_slots, tokens)
         self.assertEqual((failure.body or {}).get("upstream_text"), refusal)
         self.assertEqual(failure.image_diagnostics["unsupported_reason"], "refusal_prompt")
         self.assertEqual(
             failure.image_diagnostics["attempts"][-1]["unsupported_reason"], "refusal_prompt",
         )
         self.assertEqual(failure.image_diagnostics["attempts"][-1]["upstream_text"], refusal)
-        self.assertFalse(any(
-            item.get("step") == "retry" for item in failure.image_diagnostics["timeline"]
-        ))
+        # 重试轨迹里能看到换号重试，而不是第一次就结束。
+        retry_steps = [
+            item for item in failure.image_diagnostics["timeline"] if item.get("step") == "retry"
+        ]
+        self.assertTrue(retry_steps)
 
     def test_text_reply_is_not_reported_as_content_policy_violation(self):
         prose = "已将圣诞镂空桌布融入美式客厅。你希望洞里的宠物保持这只博美犬吗？"

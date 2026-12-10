@@ -2731,9 +2731,9 @@ def _generate_single_image_attempts(
     def schedule_generation_retry(failure: ImageGenerationError) -> bool:
         """按设置里的重试次数决定是否换号重来。返回 True 时调用方应 `continue`。
 
-        只认 RETRYABLE_IMAGE_FAILURE_MESSAGES 里的三类报错；内容违规、额度不足、
-        渠道拥堵、「不支持的应用响应」（提示词问题，见 ImageUnsupportedAppResponseError
-        分支）等都不在这里重试。
+        只认 RETRYABLE_IMAGE_FAILURE_MESSAGES 里的三类报错，外加「不支持的应用
+        响应」（上游只回正文/应用 UI、没出图）；内容违规、额度不足、渠道拥堵等
+        都不在这里重试。
 
         重试共用本次请求的剩余预算；预算快耗尽时允许「续一次」小额预算
         （image_retry_extension_secs），让晚到的失败还有一次换号机会。
@@ -2742,7 +2742,10 @@ def _generate_single_image_attempts(
         nonlocal generation_retry_count
         if generation_retry_limit <= 0 or generation_retry_count >= generation_retry_limit:
             return False
-        if not is_retryable_image_failure(str(failure)):
+        unsupported_app = isinstance(failure, ImageUnsupportedAppResponseError) or (
+            getattr(failure, "code", "") == UNSUPPORTED_APP_RESPONSE_CODE
+        )
+        if not unsupported_app and not is_retryable_image_failure(str(failure)):
             return False
         if not ensure_retry_budget("generation_retry"):
             diagnostics["retry_stopped"] = "request_deadline"
@@ -2778,6 +2781,9 @@ def _generate_single_image_attempts(
                 else "本次尝试超时：预算内没等到上游图片"
             )
             action = f"换号重试第 {generation_retry_count}/{generation_retry_limit} 次"
+        elif unsupported_app:
+            reason = "上游返回了应用/文本响应，没有生成图片"
+            action = f"按设置换号重试第 {generation_retry_count}/{generation_retry_limit} 次"
         else:
             reason = f"上游返回可重试错误（{str(failure)[:80]}）"
             action = f"按设置换号重试第 {generation_retry_count}/{generation_retry_limit} 次"
@@ -3299,9 +3305,10 @@ def _generate_single_image_attempts(
                 continue
             raise failure from exc
         except ImageUnsupportedAppResponseError as exc:
-            # 上游回的是应用/文本响应（「请修改提示词重试」、Create Pet 的 DIL 等），
-            # 不是账号故障：问题出在提示词本身，换号只会把剩余预算再耗一遍。别记这个
-            # 号一次失败，也不换号，直接把上游的判断原样返回给用户。
+            # 上游回的是应用/文本响应（「请修改提示词重试」、Create Pet 的 DIL 等）。
+            # 以前这里直接把上游判断返回给用户；线上很常见的其实是某个号/某次路由
+            # 恰好没走生图工具，换个号几秒内就能出图。先按「生成失败重试次数」换号
+            # 重试，所有号都回同样的响应才把上游原文原样返回。
             attempt_outcome = "unsupported_app_response"
             attempt_error = str(exc)
             account_service.release_image_slot(token)
@@ -3315,7 +3322,21 @@ def _generate_single_image_attempts(
             if upstream_text:
                 # 尝试轨迹里保留完整原文（日志页可展开），body 里只放 1000 字摘要。
                 attempt_extra["upstream_text"] = upstream_text
-            # 不换号：这类响应跟账号无关，重试只会让用户多等一轮完整预算。
+            if schedule_generation_retry(exc):
+                logger.warning({
+                    "event": "image_unsupported_app_response_retry",
+                    "trace_id": trace_id,
+                    "request_token": anonymize_token(token),
+                    "account_email": account_email,
+                    "conversation_id": getattr(exc, "conversation_id", ""),
+                    "unsupported_reason": unsupported_reason,
+                    "upstream_text_chars": len(upstream_text),
+                    "retry_count": generation_retry_count,
+                    "retry_limit": generation_retry_limit,
+                    "error": str(exc)[:200],
+                    "index": index,
+                })
+                continue
             diagnostics["retry_stopped"] = "unsupported_app_response"
             logger.warning({
                 "event": "image_unsupported_app_response_final",

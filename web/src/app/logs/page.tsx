@@ -90,6 +90,7 @@ const attemptOutcomes: Record<string, AttemptOutcomeStyle> = {
   mainline_rejected: { label: "主链路拒绝", variant: "warning" },
   content_policy: { label: "内容拦截", variant: "danger" },
   text_reply: { label: "只回文本", variant: "warning" },
+  unsupported_app_response: { label: "不支持的应用响应", variant: "warning" },
   generation_error: { label: "生成失败", variant: "danger" },
   upstream_error: { label: "上游报错", variant: "danger" },
   no_image: { label: "未返回图片", variant: "danger" },
