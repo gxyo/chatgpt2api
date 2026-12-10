@@ -24,6 +24,13 @@ DEFAULT_IMAGE_POLL_TIMEOUT_SECS = 75
 # 这么久就换号。正常出图会在 SSE 里直接带 file_ids；没有 id 往往是这一轮根本没
 # 开始生成，等满整个 image_poll_timeout_secs 只是白等。
 DEFAULT_IMAGE_POLL_COLD_TIMEOUT_SECS = 40
+# 单次尝试里「读 SSE 等图」的上限。上游出图慢时，如果把整个请求预算都耗在流上，
+# 预算归零后连「查对话里有没有图」的机会都没有，只能报超时。
+DEFAULT_IMAGE_STREAM_WAIT_SECS = 40
+# 换号重试时允许额外续的预算（整个请求只续一次）。晚到的 401 / 轮询超时常常
+# 发生在预算只剩十几秒时，不续一点预算，重试必然来不及。
+DEFAULT_IMAGE_RETRY_EXTENSION_SECS = 30
+MAX_IMAGE_RETRY_EXTENSION_SECS = 120
 # 生图失败后换号重新生成的次数。留空/0 = 不重试，保持原有行为。
 DEFAULT_IMAGE_GENERATION_RETRY_COUNT = 0
 DEFAULT_IMAGE_CLEANUP_INTERVAL_DAYS = 1
@@ -466,6 +473,30 @@ class ConfigStore:
         return _normalize_image_generation_retry_count(self.data.get("image_generation_retry_count"))
 
     @property
+    def image_stream_wait_secs(self) -> float:
+        """单次尝试里「读 SSE 等图」的上限（秒）。
+
+        到点还没拿到图片 id 就主动结束读流、改用轮询查对话结果，而不是把整个
+        请求预算都耗在一条不吐图的 SSE 上。上限不会超过请求总预算。
+        """
+        try:
+            value = float(self.data.get("image_stream_wait_secs", DEFAULT_IMAGE_STREAM_WAIT_SECS))
+        except (TypeError, ValueError):
+            value = float(DEFAULT_IMAGE_STREAM_WAIT_SECS)
+        if value <= 0:
+            value = float(DEFAULT_IMAGE_STREAM_WAIT_SECS)
+        return min(value, float(self.image_poll_timeout_secs))
+
+    @property
+    def image_retry_extension_secs(self) -> int:
+        """换号重试时最多额外续的秒数；0 表示不续（保持原有的硬预算行为）。"""
+        try:
+            value = int(self.data.get("image_retry_extension_secs", DEFAULT_IMAGE_RETRY_EXTENSION_SECS))
+        except (TypeError, ValueError):
+            value = DEFAULT_IMAGE_RETRY_EXTENSION_SECS
+        return max(0, min(MAX_IMAGE_RETRY_EXTENSION_SECS, value))
+
+    @property
     def image_account_concurrency(self) -> int:
         try:
             return max(1, int(self.data.get("image_account_concurrency", 3)))
@@ -581,6 +612,8 @@ class ConfigStore:
         data["image_poll_cold_timeout_secs"] = self.image_poll_cold_timeout_secs
         data["image_poll_interval_secs"] = self.image_poll_interval_secs
         data["image_poll_initial_wait_secs"] = self.image_poll_initial_wait_secs
+        data["image_stream_wait_secs"] = self.image_stream_wait_secs
+        data["image_retry_extension_secs"] = self.image_retry_extension_secs
         data["image_generation_retry_count"] = self.image_generation_retry_count
         data["image_account_concurrency"] = self.image_account_concurrency
         data["image_parallel_generation"] = self.image_parallel_generation
@@ -668,6 +701,21 @@ class ConfigStore:
                 next_data.get("image_poll_cold_timeout_secs"),
                 DEFAULT_IMAGE_POLL_COLD_TIMEOUT_SECS,
                 1,
+            )
+        if "image_stream_wait_secs" in next_data:
+            next_data["image_stream_wait_secs"] = _normalize_positive_int(
+                next_data.get("image_stream_wait_secs"),
+                DEFAULT_IMAGE_STREAM_WAIT_SECS,
+                1,
+            )
+        if "image_retry_extension_secs" in next_data:
+            next_data["image_retry_extension_secs"] = min(
+                MAX_IMAGE_RETRY_EXTENSION_SECS,
+                _normalize_positive_int(
+                    next_data.get("image_retry_extension_secs"),
+                    DEFAULT_IMAGE_RETRY_EXTENSION_SECS,
+                    0,
+                ),
             )
         if "default_upstream_model_name" in next_data:
             next_data["default_upstream_model_name"] = _normalize_upstream_model_name(

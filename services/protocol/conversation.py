@@ -18,6 +18,7 @@ from services.openai_backend_api import (
     ImageContentPolicyError,
     ImageMainlineStateError,
     ImagePollTimeoutError,
+    ImageStreamWaitTimeout,
     OpenAIBackendAPI,
     is_content_policy_error,
     is_skipped_mainline_error,
@@ -127,6 +128,16 @@ TRANSIENT_TEXT_RESCUE_WINDOW_SECS = 12.0
 TRANSIENT_IMAGE_RESCUE_WINDOW_SECS = 20.0
 TRANSIENT_RESCUE_SLEEP_SECS = 2.0
 IMAGE_POLL_TIMEOUT_MESSAGE = "当前生图任务处理超时，请稍后重试"
+# 图已经生成、卡在「下载图片字节」这一步时账号 token 被上游吊销。这跟「没出图」
+# 是两回事：重试只需要换号重下（或同号刷新后重下），不需要重新生成，文案也不能
+# 再报成生图超时。
+IMAGE_DOWNLOAD_AUTH_MESSAGE = "图片已生成，但当前账号授权已失效，请稍后重试"
+IMAGE_DOWNLOAD_AUTH_CODE = "token_revoked"
+# 转向轮询时给下载/落盘留的余量：轮询本身可以花到剩余预算，但别把最后几秒
+# 也等没了，否则图找到了却下载不了。
+POLL_DOWNLOAD_RESERVE_SECS = 15.0
+# 换号重试最多额外续几次预算。只续一次，避免慢生成被反复放大成几分钟。
+MAX_BUDGET_EXTENSIONS = 1
 # 上游已经把图片资产 id 发进 SSE、但请求预算刚好在流尾耗尽时，给「换下载地址 +
 # 拉字节」留的宽限。图已经生成，不能因为预算到点就把成品丢掉；这段宽限只作用在
 # backend.deadline（取图），不改外层 attempt_deadline（换号重试预算）。
@@ -1056,6 +1067,7 @@ def conversation_events(
     images: list[str] | None = None,
     size: str | None = None,
     quality: str = "auto",
+    stream_wait_secs: float | None = None,
 ) -> Iterator[dict[str, Any]]:
     normalized = normalize_messages(messages or ([{"role": "user", "content": prompt}] if prompt else []))
     image_model = is_supported_image_model(model)
@@ -1068,6 +1080,7 @@ def conversation_events(
         prompt=final_prompt,
         images=images if image_model else None,
         system_hints=["picture_v2"] if image_model else None,
+        stream_wait_secs=stream_wait_secs if image_model else None,
     )
     yield from iter_conversation_payloads(payloads, history_text, history_messages)
 
@@ -1218,6 +1231,8 @@ def stream_image_outputs(
     # 预算在流尾耗尽、但上游已经把图片 id 发出来时，记下原超时：取图成功就正常
     # 返回；取图失败再把它抛出去，保持「没拿到图 = 超时失败」的原有语义。
     stream_timeout_exc: ImagePollTimeoutError | None = None
+    # 读流到了独立上限（还没见到图片 id）：不是失败，转去轮询对话结果。
+    stream_capped = False
     # 阶段打点：失败时 backend.image_phase_diagnostics() 会折算成各阶段耗时，
     # 用来回答「这条请求的时间到底花在握手、主链路还是轮询上」。
     _mark_phase(backend, "conversation_start")
@@ -1229,8 +1244,12 @@ def stream_image_outputs(
                 images=request.images or [],
                 size=request.size,
                 quality=request.quality,
+                stream_wait_secs=getattr(config, "image_stream_wait_secs", None),
         ):
             last = event
+            if event.get("file_ids") or event.get("sediment_ids"):
+                # 告诉 backend 的逐行检查：已经有资产了，不能再按等图上限截断流。
+                setattr(backend, "image_asset_seen", True)
             _remember_stream_event(backend, event)
             if event.get("type") == "conversation.delta":
                 delta = str(event.get("delta") or "")
@@ -1274,6 +1293,24 @@ def stream_image_outputs(
                     upstream_event_type=raw_type,
                     has_image_asset=bool(event.get("file_ids") or event.get("sediment_ids")),
                 )
+    except ImageStreamWaitTimeout as exc:
+        # 等图超时（不是预算耗尽）：上游流还开着，但迟迟不发图片 id。先把流断掉，
+        # 把剩下的预算留给轮询——图片很可能只是还没提交到对话里。
+        stream_capped = True
+        conversation_id = str(last.get("conversation_id") or "")
+        logger.info({
+            "event": "image_stream_wait_capped",
+            "conversation_id": conversation_id,
+            "stream_wait_secs": getattr(config, "image_stream_wait_secs", None),
+            "tool_invoked": last.get("tool_invoked"),
+            "turn_use_case": last.get("turn_use_case"),
+            "file_ids": len(last.get("file_ids") or []),
+            "sediment_ids": len(last.get("sediment_ids") or []),
+            "index": index,
+        })
+        if last.get("file_ids") or last.get("sediment_ids"):
+            # 竞态：截断前最后一行已经带上了资产 id，按「预算在流尾耗尽」处理。
+            stream_timeout_exc = exc
     except ImagePollTimeoutError as exc:
         # Create Pet 这类应用可能一直流 DIL，直到预算到点都没有图片 id。
         # 已经能看出是应用响应时，按「不支持的应用响应」收尾，而不是记成生图失败。
@@ -1296,6 +1333,10 @@ def stream_image_outputs(
                 reason=reason or "app_ui_timeout",
             ) from None
         if not last.get("file_ids") and not last.get("sediment_ids"):
+            # 失败日志要能定位到具体对话：轮询超时以前只留账号，事后没法回上游查
+            # 这张图到底有没有生成。conversation_id 从流事件里带出来。
+            if not getattr(exc, "conversation_id", ""):
+                setattr(exc, "conversation_id", str(last.get("conversation_id") or ""))
             raise
         # 图已经生成、id 也已经在 SSE 里拿到了，只是预算恰好在流尾耗尽。
         # 不能把成品丢掉：继续往下走取图，backend.deadline 会补一段取图宽限。
@@ -1504,10 +1545,27 @@ def stream_image_outputs(
     # 当检测到文本回复（含 referenced_image_ids）时仍继续轮询图片结果，
     # 但轮询预算必须尊重请求级 deadline / image_poll_timeout_secs。
     poll_timeout = config.image_poll_timeout_secs
-    if not file_ids and not sediment_ids and not is_text_reply:
+    if stream_capped and not file_ids and not sediment_ids and not is_text_reply:
+        # 流是被「等图上限」主动截断的：上游大概率还在生成，不是没开始。此时别用
+        # 40s 冷轮询提前放弃，把剩余预算都给轮询，只留一点给下载/落盘。
+        remaining = remaining_image_deadline_secs(request.deadline)
+        if remaining is not None:
+            poll_timeout = max(
+                15.0,
+                min(float(poll_timeout), remaining - POLL_DOWNLOAD_RESERVE_SECS),
+            )
+        logger.info({
+            "event": "image_poll_after_stream_cap",
+            "conversation_id": conversation_id,
+            "poll_timeout_secs": poll_timeout,
+            "remaining_secs": round(remaining, 1) if remaining is not None else None,
+            "tool_invoked": last.get("tool_invoked"),
+            "index": index,
+        })
+    elif not file_ids and not sediment_ids and not is_text_reply:
         # 冷轮询：主链路一个图片 id 都没给。即使 tool_invoked=True 说明工具被调起，
         # 正常路径也已经错过了；按更短的预算等一会儿就换号，别把整个请求预算耗在这。
-        cold_timeout = float(config.image_poll_cold_timeout_secs)
+        cold_timeout = float(getattr(config, "image_poll_cold_timeout_secs", 40))
         if cold_timeout < poll_timeout:
             logger.info({
                 "event": "image_poll_cold_budget",
@@ -1550,6 +1608,9 @@ def stream_image_outputs(
             })
             image_urls = []
         else:
+            # 轮询超时的失败日志也要能定位到具体对话。
+            if not getattr(exc, "conversation_id", ""):
+                setattr(exc, "conversation_id", conversation_id or "")
             raise
     except Exception as exc:
         # 当检测到文本回复时，首次轮询的临时网络错误不应直接中断，
@@ -1571,6 +1632,8 @@ def stream_image_outputs(
             })
             image_urls = []
         else:
+            if not getattr(exc, "conversation_id", ""):
+                setattr(exc, "conversation_id", conversation_id or "")
             raise
 
     _mark_phase(backend, "poll_done")
@@ -1579,11 +1642,76 @@ def stream_image_outputs(
             if request.progress_callback:
                 request.progress_callback("receiving_image")
             _mark_phase(backend, "download_start")
+            try:
+                image_bytes = backend.download_image_bytes(image_urls)
+            except Exception as download_exc:
+                if stream_timeout_exc is not None:
+                    raise
+                if not is_token_auth_error(download_exc, str(download_exc)):
+                    raise
+                # 图已经生成好了，只是下载时账号 token 被上游吊销。刷一次 token
+                # 用同一个号重下，成功就不必重新生成——重新生成要再烧一个号、
+                # 再等几十秒，还可能把这张已经做好的图彻底弄丢。
+                if isinstance(getattr(backend, "image_resolve_diagnostics", None), dict):
+                    backend.image_resolve_diagnostics["download_auth_failed"] = True
+                logger.warning({
+                    "event": "image_download_auth_refresh_retry",
+                    "conversation_id": conversation_id,
+                    "account_email": str((getattr(backend, "account", {}) or {}).get("email") or ""),
+                    "url_count": len(image_urls),
+                    "error": str(download_exc)[:200],
+                    "index": index,
+                })
+                refreshed_token = ""
+                try:
+                    refreshed_token = account_service.refresh_access_token(
+                        backend.access_token, force=True, event="image_download",
+                    )
+                except Exception as refresh_exc:
+                    logger.warning({
+                        "event": "image_download_token_refresh_failed",
+                        "conversation_id": conversation_id,
+                        "error": str(refresh_exc)[:200],
+                        "index": index,
+                    })
+                if refreshed_token:
+                    try:
+                        retry_backend = OpenAIBackendAPI(
+                            access_token=refreshed_token,
+                            deadline=getattr(backend, "deadline", None),
+                        )
+                        retry_backend.trace_id = getattr(backend, "trace_id", "")
+                        image_bytes = retry_backend.download_image_bytes(image_urls)
+                        logger.info({
+                            "event": "image_download_after_refresh_ok",
+                            "conversation_id": conversation_id,
+                            "url_count": len(image_urls),
+                            "index": index,
+                        })
+                    except Exception as retry_exc:
+                        logger.warning({
+                            "event": "image_download_after_refresh_failed",
+                            "conversation_id": conversation_id,
+                            "error": str(retry_exc)[:200],
+                            "index": index,
+                        })
+                        refreshed_token = ""
+                if not refreshed_token:
+                    failure = ImageGenerationError(
+                        IMAGE_DOWNLOAD_AUTH_MESSAGE,
+                        status_code=502,
+                        error_type="server_error",
+                        code=IMAGE_DOWNLOAD_AUTH_CODE,
+                        conversation_id=conversation_id,
+                    )
+                    # 已经刷新过一次了，外层别再刷一遍白等；直接换号。
+                    setattr(failure, "refresh_already_failed", True)
+                    raise failure from download_exc
+            _mark_phase(backend, "download_done")
             image_items = [
                 {"b64_json": base64.b64encode(image_data).decode("ascii")}
-                for image_data in backend.download_image_bytes(image_urls)
+                for image_data in image_bytes
             ]
-            _mark_phase(backend, "download_done")
             formatted = format_image_result(
                 image_items,
                 request.prompt,
@@ -2417,11 +2545,13 @@ def _generate_single_image_attempts(
     request_budget_secs = (
         max(0.0, float(request.deadline) - time.monotonic()) if request.deadline is not None else None
     )
-    # 整次请求（含所有换号重试）共用同一份预算：重试只在剩余时间里跑，不续期。
-    # 以前每次重试都续满一份新预算，单次 120s + 重试 3 次最坏要等 480s
-    # （线上实测 489s），还把号池里的号全烧了一遍；而同样的慢生成重试几次
-    # 并不会变快。需要更长的单次等待，请在设置页调大「图片轮询超时」。
+    # 整次请求（含所有换号重试）共用同一份预算：重试只在剩余时间里跑。
+    # 换号重试允许额外续一次小预算（image_retry_extension_secs，默认 30s）：
+    # 晚到的 401 / 轮询超时常常发生在预算只剩十几秒时，不续一点预算，重试
+    # 必然来不及，最后只能给用户报一个和实际原因无关的「生图超时」。
+    # 只续一次，避免以前「每次重试续满 120s」把单次请求放大到 8 分钟。
     attempt_deadline = request.deadline
+    budget_extensions = 0
     # 这次尝试真正剩下的预算。日志里的「预算剩余」用这份。
     attempt_remaining_secs: float | None = None
     # 下面这几个在循环里被反复重绑，失败快照（finally 里那个闭包）读的是当前值。
@@ -2461,6 +2591,39 @@ def _generate_single_image_attempts(
             if value is not None and value != "":
                 entry[key] = value
         timeline.append(entry)
+
+    def ensure_retry_budget(reason: str) -> bool:
+        """换号重试前确认预算；剩得不多时最多续一次小额度。
+
+        返回 True 表示可以继续重试（还有剩余预算，或刚刚续过）。
+        只续一次：晚到的 401 / 轮询超时重试有救，慢生成也不会被放大成几分钟。
+        """
+        nonlocal attempt_deadline, budget_extensions
+        remaining = remaining_image_deadline_secs(attempt_deadline)
+        if remaining is None:
+            return True
+        extension = float(getattr(config, "image_retry_extension_secs", 0) or 0)
+        if extension <= 0:
+            return remaining > 0
+        if remaining > extension:
+            return True
+        if budget_extensions >= MAX_BUDGET_EXTENSIONS:
+            return False
+        budget_extensions += 1
+        # 从此刻起续一份完整额度，而不是在已经耗掉的预算上再加。
+        attempt_deadline = max(attempt_deadline, time.monotonic()) + extension
+        diagnostics["budget_extensions"] = budget_extensions
+        diagnostics["retry_deadline_extended_secs"] = round(
+            remaining_image_deadline_secs(attempt_deadline) or 0.0, 1,
+        )
+        mark_timeline(
+            "budget_extend", "延长重试预算",
+            f"重试前预算只剩 {max(0.0, remaining):.1f}s，额外续 {extension:.0f}s"
+            f"（第 {budget_extensions}/{MAX_BUDGET_EXTENSIONS} 次）",
+            reason=reason,
+            extension_secs=extension,
+        )
+        return True
 
     mark_timeline(
         "request_start",
@@ -2567,15 +2730,16 @@ def _generate_single_image_attempts(
         渠道拥堵、「不支持的应用响应」（提示词问题，见 ImageUnsupportedAppResponseError
         分支）等都不在这里重试。
 
-        重试共用本次请求的剩余预算，不续期：本地超时通常正好把预算耗尽，
-        此时直接返回 False，避免把同样慢的生成按重试次数重做一遍。
+        重试共用本次请求的剩余预算；预算快耗尽时允许「续一次」小额预算
+        （image_retry_extension_secs），让晚到的失败还有一次换号机会。
+        续期只发生一次，不会把一次请求放大成好几份超时。
         """
         nonlocal generation_retry_count
         if generation_retry_limit <= 0 or generation_retry_count >= generation_retry_limit:
             return False
         if not is_retryable_image_failure(str(failure)):
             return False
-        if image_deadline_expired(attempt_deadline):
+        if not ensure_retry_budget("generation_retry"):
             diagnostics["retry_stopped"] = "request_deadline"
             mark_timeline(
                 "retry_stopped",
@@ -3077,10 +3241,11 @@ def _generate_single_image_attempts(
             # 轮询超时 / 主链路没起图：如果还没有拿到最终消息/图片，只丢弃本账号的进度并换号重试。
             if not returned_message and not returned_result:
                 poll_timeout_retry_count += 1
-                # 内置的自动换号重试只能花剩余预算；预算已经耗尽时交给下面
-                # 配置的「生成失败重试」——它同样只在剩余预算内生效，不会再续期。
-                if poll_timeout_retry_count <= MAX_POLL_TIMEOUT_RETRIES and not image_deadline_expired(
-                    attempt_deadline,
+                # 内置的自动换号重试花剩余预算；预算见底时按配置续一次小额预算，
+                # 续不了了才交给下面的「生成失败重试」收尾。
+                if (
+                    poll_timeout_retry_count <= MAX_POLL_TIMEOUT_RETRIES
+                    and ensure_retry_budget("poll_timeout")
                 ):
                     logger.warning({
                         "event": "image_poll_timeout_retry",
@@ -3194,18 +3359,33 @@ def _generate_single_image_attempts(
             if not final_output_emitted and is_token_auth_error(exc, error_text):
                 # 尝试轨迹里别再用 generation_error 这种通用标签：这是明确的 token 失效。
                 attempt_outcome = "invalid_token"
-                try:
-                    refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
-                except Exception as refresh_exc:
+                if getattr(exc, "refresh_already_failed", False):
+                    # 取图阶段已经刷过一次并重试下载过了：再刷一遍只会白等，
+                    # 直接换号。
                     refreshed_token = ""
+                    attempt_extra["download_auth_failed"] = True
                     logger.warning({
-                        "event": "image_stream_token_refresh_failed",
+                        "event": "image_stream_download_auth_switch_account",
                         "trace_id": trace_id,
                         "request_token": anonymize_token(token),
                         "account_email": account_email,
+                        "conversation_id": getattr(exc, "conversation_id", ""),
                         "index": index,
-                        "error": str(refresh_exc)[:200],
+                        "error": error_text[:200],
                     })
+                else:
+                    try:
+                        refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
+                    except Exception as refresh_exc:
+                        refreshed_token = ""
+                        logger.warning({
+                            "event": "image_stream_token_refresh_failed",
+                            "trace_id": trace_id,
+                            "request_token": anonymize_token(token),
+                            "account_email": account_email,
+                            "index": index,
+                            "error": str(refresh_exc)[:200],
+                        })
                 if refreshed_token and refreshed_token != token:
                     attempt_outcome = "token_refreshed"
                     logger.warning({
@@ -3221,7 +3401,10 @@ def _generate_single_image_attempts(
                         "上游返回 token 失效，已强制刷新 access token，同号重试（不消耗换号次数）",
                         reason="token_refreshed",
                     )
-                    continue
+                    if ensure_retry_budget("token_refreshed"):
+                        continue
+                    # token 已经刷新成功，不能因为没预算再把号删掉；把失败直接带出去。
+                    raise
                 account_service.remove_invalid_token(token, "image_stream")
                 logger.warning({
                     "event": "image_stream_invalid_token_switch_account",
@@ -3230,13 +3413,19 @@ def _generate_single_image_attempts(
                     "account_email": account_email,
                     "index": index,
                     "error": error_text[:200],
+                    # 吊销现场：新注册的号、用量大的号、还是没走代理？排查触发条件用。
+                    "account_created_at": str(account.get("created_at") or ""),
+                    "account_success": account.get("success"),
+                    "account_fail": account.get("fail"),
+                    "account_has_proxy": bool(account.get("proxy")),
                 })
                 mark_timeline(
                     "retry", "token 失效换号",
                     "token 刷新后仍然失效，已把该号标记失效并立即换号（不消耗配置重试次数）",
                     reason="invalid_token",
                 )
-                continue
+                if ensure_retry_budget("invalid_token"):
+                    continue
             # 如果是模型返回文本而非图片，尝试换账号重试。
             # 文本回复有两种识别方式：正文里带工具参数 JSON（旧逻辑），或上游
             # 明确回了正文但轮询拿不到图（text_reply 标记，code=upstream_text_reply）。
@@ -3272,10 +3461,10 @@ def _generate_single_image_attempts(
                 }
                 if (
                     text_reply_retry_count <= MAX_TEXT_REPLY_RETRIES
-                    and not image_deadline_expired(attempt_deadline)
+                    and ensure_retry_budget("text_reply")
                 ):
-                    # 文本回复通常出现在预算快耗尽时；重试只花剩余预算，不再续期，
-                    # 否则一次请求会因为正文重试被放大到好几分钟。
+                    # 文本回复通常出现在预算快耗尽时；重试只花剩余预算（预算见底时
+                    # 最多按配置续一次），不会因为正文重试被放大到好几分钟。
                     remaining = remaining_image_deadline_secs(attempt_deadline)
                     logger.warning({
                         "event": "image_model_text_reply_retry",
@@ -3432,18 +3621,32 @@ def _generate_single_image_attempts(
             if not final_output_emitted and is_token_auth_error(exc, last_error):
                 # 401 / token_revoked 不走通用的 upstream_error 标签，日志里直接写清楚。
                 attempt_outcome = "invalid_token"
-                try:
-                    refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
-                except Exception as refresh_exc:
+                if getattr(exc, "refresh_already_failed", False):
+                    # 取图阶段已经刷新并重试过下载：再刷一遍没有意义，直接换号。
                     refreshed_token = ""
+                    attempt_extra["download_auth_failed"] = True
                     logger.warning({
-                        "event": "image_stream_token_refresh_failed",
+                        "event": "image_stream_download_auth_switch_account",
                         "trace_id": trace_id,
                         "request_token": anonymize_token(token),
                         "account_email": account_email,
+                        "conversation_id": getattr(exc, "conversation_id", ""),
                         "index": index,
-                        "error": str(refresh_exc)[:200],
+                        "error": last_error[:200],
                     })
+                else:
+                    try:
+                        refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
+                    except Exception as refresh_exc:
+                        refreshed_token = ""
+                        logger.warning({
+                            "event": "image_stream_token_refresh_failed",
+                            "trace_id": trace_id,
+                            "request_token": anonymize_token(token),
+                            "account_email": account_email,
+                            "index": index,
+                            "error": str(refresh_exc)[:200],
+                        })
                 if refreshed_token and refreshed_token != token:
                     attempt_outcome = "token_refreshed"
                     logger.warning({
@@ -3459,7 +3662,16 @@ def _generate_single_image_attempts(
                         "上游返回 token 失效，已强制刷新 access token，同号重试（不消耗换号次数）",
                         reason="token_refreshed",
                     )
-                    continue
+                    if ensure_retry_budget("token_refreshed"):
+                        continue
+                    # token 已刷新成功但没预算再跑一轮：不要删号，返回可读的失败。
+                    raise ImageGenerationError(
+                        "upstream authentication token is invalid",
+                        status_code=502,
+                        code="invalid_token",
+                        account_email=account_email,
+                        conversation_id=getattr(exc, "conversation_id", ""),
+                    ) from exc
                 account_service.remove_invalid_token(token, "image_stream")
                 logger.warning({
                     "event": "image_stream_invalid_token_switch_account",
@@ -3468,13 +3680,19 @@ def _generate_single_image_attempts(
                     "account_email": account_email,
                     "index": index,
                     "error": last_error[:200],
+                    # 吊销现场：新注册的号、用量大的号、还是没走代理？排查触发条件用。
+                    "account_created_at": str(account.get("created_at") or ""),
+                    "account_success": account.get("success"),
+                    "account_fail": account.get("fail"),
+                    "account_has_proxy": bool(account.get("proxy")),
                 })
                 mark_timeline(
                     "retry", "token 失效换号",
                     "token 刷新后仍然失效，已把该号标记失效并立即换号（不消耗配置重试次数）",
                     reason="invalid_token",
                 )
-                continue
+                if ensure_retry_budget("invalid_token"):
+                    continue
             # skipped_mainline 是 conduit 握手状态被同号并发吃掉，不是模型输出。
             # 主链路在抛 400 之前往往已经发过 message_marker / conversation.delta，
             # 消费循环会给这些 progress 置 emitted_for_token=True；但它们既不是最终
@@ -3496,8 +3714,9 @@ def _generate_single_image_attempts(
                         f"{retry_cause}（{retry_detail}）；继续换号再试",
                         reason=retry_reason if mainline_rejected else "transient_rescue",
                     )
-                    continue
-                if transient_attempts >= MAX_INITIAL_TRANSIENT_IMAGE_ACCOUNT_ATTEMPTS:
+                    if ensure_retry_budget("transient_rescue"):
+                        continue
+                elif transient_attempts >= MAX_INITIAL_TRANSIENT_IMAGE_ACCOUNT_ATTEMPTS:
                     rescue_deadline = time.time() + TRANSIENT_IMAGE_RESCUE_WINDOW_SECS
                     mark_timeline(
                         "rescue_enter", "进入抢救窗口",
@@ -3505,15 +3724,18 @@ def _generate_single_image_attempts(
                         f"{TRANSIENT_IMAGE_RESCUE_WINDOW_SECS:.0f}s 内持续换号重试",
                         reason=retry_reason,
                     )
-                    continue
-                mark_timeline(
-                    "retry", f"{retry_cause}换号",
-                    f"{retry_cause}（{retry_detail}）；换号重试第 {transient_attempts}/"
-                    f"{MAX_INITIAL_TRANSIENT_IMAGE_ACCOUNT_ATTEMPTS} 次",
-                    retry_count=transient_attempts,
-                    reason=retry_reason,
-                )
-                continue
+                    if ensure_retry_budget("transient_rescue"):
+                        continue
+                else:
+                    mark_timeline(
+                        "retry", f"{retry_cause}换号",
+                        f"{retry_cause}（{retry_detail}）；换号重试第 {transient_attempts}/"
+                        f"{MAX_INITIAL_TRANSIENT_IMAGE_ACCOUNT_ATTEMPTS} 次",
+                        retry_count=transient_attempts,
+                        reason=retry_reason,
+                    )
+                    if ensure_retry_budget("transient_upstream"):
+                        continue
             # TLS/SSL 连接错误：自动重试。判断用 attempt_error（上游原始异常）：
             # transient 错误早就把 last_error 洗成了「当前渠道拥堵」，拿它匹配
             # curl: (35)/(28) 永远匹配不上，这两个分支以前对目标错误全是死代码。
@@ -3565,11 +3787,16 @@ def _generate_single_image_attempts(
                     )
                     sleep_with_image_deadline(wait_secs, attempt_deadline)
                     continue
+            conversation_id = str(getattr(exc, "conversation_id", "") or "")
             if transient:
-                failure = ImageGenerationError(CHANNEL_BUSY_MESSAGE, account_email=account_email, conversation_id="")
+                failure = ImageGenerationError(
+                    CHANNEL_BUSY_MESSAGE, account_email=account_email,
+                    conversation_id=conversation_id,
+                )
             else:
                 failure = ImageGenerationError(
-                    image_stream_error_message(last_error), account_email=account_email, conversation_id=""
+                    image_stream_error_message(last_error), account_email=account_email,
+                    conversation_id=conversation_id,
                 )
             if schedule_generation_retry(failure):
                 continue

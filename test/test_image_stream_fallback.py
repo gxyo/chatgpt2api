@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from services.config import ConfigStore
+from services.openai_backend_api import (
+    ImagePollTimeoutError,
+    ImageStreamWaitTimeout,
+)
+from services.protocol import conversation
+from services.protocol.conversation import ConversationRequest
+from utils.helper import UpstreamHTTPError
+
+
+class FakeImageBackend:
+    """只实现 stream_image_outputs 会用到的取图接口。"""
+
+    def __init__(self, urls: list[str] | None = None):
+        self.access_token = "token-a"
+        self.account = {"email": "a@example.test"}
+        self.deadline = time.monotonic() + 60
+        self.trace_id = "trace-1"
+        self.image_asset_seen = False
+        self.image_stream_tail: list[dict] = []
+        self.image_phases: dict[str, float] = {}
+        self.image_resolve_diagnostics: dict = {}
+        self.urls = urls if urls is not None else ["http://img/1"]
+        self.poll_timeouts: list[float] = []
+        self.downloaded: list[list[str]] = []
+
+    def _query_backend_tasks(self, conversation_id="", timeout_secs=10.0):
+        return []
+
+    def resolve_conversation_image_urls(
+            self, conversation_id, file_ids, sediment_ids,
+            poll: bool = True, poll_timeout_secs=None,
+    ):
+        self.poll_timeouts.append(poll_timeout_secs)
+        return list(self.urls)
+
+    def download_image_bytes(self, urls):
+        self.downloaded.append(list(urls))
+        return [b"image-bytes"]
+
+
+def _event(**overrides):
+    event = {
+        "type": "conversation.event",
+        "text": "",
+        "conversation_id": "conv-1",
+        "file_ids": [],
+        "sediment_ids": [],
+        "blocked": False,
+        "tool_invoked": True,
+        "turn_use_case": "image gen",
+        "raw": {},
+    }
+    event.update(overrides)
+    return event
+
+
+class StreamWaitConfigTests(unittest.TestCase):
+    def test_defaults_and_clamping(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "config.json"
+            path.write_text(json.dumps({"auth-key": "test-auth"}), encoding="utf-8")
+            store = ConfigStore(path)
+
+            self.assertEqual(store.image_stream_wait_secs, 40)
+            self.assertEqual(store.image_retry_extension_secs, 30)
+
+            # 等图上限不会超过请求总预算；续期上限 120s，0 表示关闭。
+            store.update({"image_stream_wait_secs": 999, "image_retry_extension_secs": 999})
+            self.assertEqual(store.image_stream_wait_secs, store.image_poll_timeout_secs)
+            self.assertEqual(store.image_retry_extension_secs, 120)
+
+            store.update({"image_retry_extension_secs": 0})
+            self.assertEqual(store.image_retry_extension_secs, 0)
+
+
+class StreamWaitCapTests(unittest.TestCase):
+    def test_stream_wait_timeout_falls_back_to_poll_instead_of_failing(self):
+        backend = FakeImageBackend()
+        seen_kwargs: dict = {}
+
+        def fake_events(*args, **kwargs):
+            seen_kwargs.update(kwargs)
+            yield _event()
+            raise ImageStreamWaitTimeout("image stream wait exceeded")
+
+        request = ConversationRequest(
+            model="gpt-image-2",
+            prompt="draw a cat",
+            images=["data:image/png;base64,AA=="],
+            deadline=time.monotonic() + 120,
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            outputs = list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertEqual(backend.downloaded, [["http://img/1"]])
+        # 等图上限按设置传给了读流层。
+        self.assertEqual(seen_kwargs.get("stream_wait_secs"), conversation.config.image_stream_wait_secs)
+        # 截断后用的是剩余预算轮询，而不是 40s 冷轮询。
+        self.assertEqual(len(backend.poll_timeouts), 1)
+        self.assertGreater(backend.poll_timeouts[0], conversation.config.image_poll_cold_timeout_secs)
+
+    def test_poll_timeout_keeps_conversation_id_for_failure_log(self):
+        backend = FakeImageBackend()
+
+        def fake_events(*args, **kwargs):
+            yield _event(conversation_id="conv-9")
+
+        def fake_resolve(*args, **kwargs):
+            raise ImagePollTimeoutError("image request deadline exceeded")
+
+        backend.resolve_conversation_image_urls = fake_resolve
+        request = ConversationRequest(
+            model="gpt-image-2", prompt="draw a cat",
+            images=["data:image/png;base64,AA=="],
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            with self.assertRaises(ImagePollTimeoutError) as raised:
+                list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(getattr(raised.exception, "conversation_id", ""), "conv-9")
+
+
+class DownloadAuthSalvageTests(unittest.TestCase):
+    def test_download_401_retries_with_refreshed_token_before_switching(self):
+        backend = FakeImageBackend()
+
+        def failing_download(urls):
+            raise UpstreamHTTPError(
+                "image_download", 401,
+                {"error": {"message": "Encountered invalidated oauth token", "code": "token_revoked"}},
+            )
+
+        backend.download_image_bytes = failing_download
+
+        class RefreshedBackend:
+            def __init__(self, access_token="", deadline=None):
+                self.access_token = access_token
+                self.trace_id = ""
+                self.deadline = deadline
+
+            def download_image_bytes(self, urls):
+                return [b"image-bytes"]
+
+        fake_accounts = SimpleNamespace(
+            refresh_access_token=lambda token, **kwargs: "token-refreshed",
+        )
+
+        def fake_events(*args, **kwargs):
+            yield _event(conversation_id="conv-2")
+
+        request = ConversationRequest(
+            model="gpt-image-2", prompt="draw a cat",
+            images=["data:image/png;base64,AA=="],
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events), \
+                mock.patch.object(conversation, "account_service", fake_accounts), \
+                mock.patch.object(conversation, "OpenAIBackendAPI", RefreshedBackend):
+            outputs = list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertTrue(backend.image_resolve_diagnostics.get("download_auth_failed"))
+
+
+if __name__ == "__main__":
+    unittest.main()

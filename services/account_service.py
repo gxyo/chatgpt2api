@@ -44,6 +44,11 @@ class AccountService:
     _REFRESH_TOKEN_KEEPALIVE_ERROR_BACKOFF_SECONDS = 6 * 60 * 60
     _REFRESH_TOKEN_KEEPALIVE_BATCH_SIZE = 3
     _TOKEN_REFRESH_ERROR_BACKOFF_SECONDS = 5 * 60
+    # 同一账号刚刷新过 token 时，其它并发请求拿到的 401 多半是「旧 token 已被
+    # 轮换」而不是真的失效。此时直接复用新的 active token，不要再打一次 OAuth：
+    # 连续 refresh 会继续把上一条 access token 顶掉，在并发请求之间形成
+    # 「刷新 → 别条 401 → 再刷新」的连锁，最后整批请求/账号一起被判失效。
+    _TOKEN_REFRESH_REUSE_WINDOW_SECONDS = 60
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
     _OAUTH_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
     _OAUTH_USER_AGENT = (
@@ -494,6 +499,23 @@ class AccountService:
             active_token = str(account.get("access_token") or resolved_token or access_token)
             if not self._token_needs_refresh(active_token, force=force):
                 return active_token
+            requested_token = str(access_token or "").strip()
+            if force and requested_token and active_token != requested_token:
+                # 请求用的还是轮换前的旧 token：别的线程已经刷过了，直接给它新 token。
+                refreshed_at = self._parse_time(account.get("last_token_refresh_at"))
+                recently_refreshed = (
+                    refreshed_at is not None
+                    and (datetime.now(timezone.utc) - refreshed_at).total_seconds()
+                    < self._TOKEN_REFRESH_REUSE_WINDOW_SECONDS
+                )
+                if recently_refreshed:
+                    logger.warning({
+                        "event": "token_refresh_reuse_active",
+                        "source": event,
+                        "account_email": str(account.get("email") or ""),
+                        "note": "旧 token 的 401 来自并发刷新轮换，复用当前 active token，避免刷新连锁",
+                    })
+                    return active_token
             refresh_token = str(account.get("refresh_token") or "").strip()
             if not refresh_token:
                 return active_token

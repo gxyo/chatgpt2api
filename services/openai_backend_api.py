@@ -48,6 +48,15 @@ class ImageRequestTimeoutError(ImagePollTimeoutError):
     pass
 
 
+class ImageStreamWaitTimeout(ImagePollTimeoutError):
+    """SSE 等图超过独立上限（不是请求预算耗尽）。
+
+    上游出图经常要几十秒，慢的时候会把整份请求预算耗在一条不发图片 id 的 SSE
+    上。到达 `image_stream_wait_secs` 后主动结束读流，改走「轮询对话取图」，
+    尽量把已经生成好的图拿回来；调用方要把它和真正的轮询超时分开处理。
+    """
+
+
 class ImageContentPolicyError(RuntimeError):
     """Raised when image generation is blocked by content policy moderation."""
     pass
@@ -301,6 +310,9 @@ class OpenAIBackendAPI:
         # 取图阶段的现场：SSE 给了哪些 id、直接解析是否落空、回退轮询等了多久、
         # 每个 id 换下载地址失败的原因。失败时随诊断一起进调用日志。
         self.image_resolve_diagnostics: Dict[str, Any] = {}
+        # SSE 里是否已经出现过图片资产 id。出现了就不能再按「等图超时」截断流：
+        # 图已经生成，剩下的只是取图，丢流等于丢成品。
+        self.image_asset_seen = False
         # 轮询进行中的实时现场。请求级 deadline 常常是在轮询的 sleep 里撞上的，
         # 那个异常由 `_remaining_deadline_secs()` 抛，拿不到局部变量；把现场挂在
         # 实例上，超时异常就能带着查询次数/耗时/最后状态一起出日志。
@@ -3048,10 +3060,13 @@ class OpenAIBackendAPI:
             prompt: str = "",
             images: Optional[list[str]] = None,
             system_hints: Optional[list[str]] = None,
+            stream_wait_secs: float | None = None,
     ) -> Iterator[str]:
         system_hints = system_hints or []
         if "picture_v2" in system_hints:
-            yield from self._stream_picture_conversation(prompt, model, images or [])
+            yield from self._stream_picture_conversation(
+                prompt, model, images or [], stream_wait_secs=stream_wait_secs,
+            )
             return
 
         normalized = messages or [{"role": "user", "content": prompt}]
@@ -3184,6 +3199,7 @@ class OpenAIBackendAPI:
             prompt: str,
             model: str,
             images: list[str],
+            stream_wait_secs: float | None = None,
     ) -> Iterator[str]:
         if not self.access_token:
             raise RuntimeError("access_token is required for image endpoints")
@@ -3276,7 +3292,27 @@ class OpenAIBackendAPI:
             # 生图主链路：上游出图期间可能只发保活注释行，真正带图的 data 事件
             # 迟迟不来。必须逐行检查 deadline，否则 50s 的预算会被一条慢流
             # 卡到 80s+ 才在下一个 data 事件上发现超时。
-            yield from iter_sse_payloads(response, on_line=self._remaining_deadline_secs)
+            #
+            # 另外，等图本身也要有独立上限：慢流不吐图时，整份请求预算会被流吃掉，
+            # 预算归零后轮询兜底就再也没机会跑了。到 `stream_wait_secs` 还没见到
+            # 图片资产 id 就主动断流，交给调用方轮询对话结果。
+            stream_deadline = (
+                time.monotonic() + float(stream_wait_secs)
+                if stream_wait_secs and float(stream_wait_secs) > 0
+                else None
+            )
+
+            def _check_stream_line() -> None:
+                # 请求总预算仍是硬上限；等图上限只用来提前转轮询。
+                self._remaining_deadline_secs()
+                if (
+                    stream_deadline is not None
+                    and not self.image_asset_seen
+                    and time.monotonic() >= stream_deadline
+                ):
+                    raise ImageStreamWaitTimeout("image stream wait exceeded")
+
+            yield from iter_sse_payloads(response, on_line=_check_stream_line)
         finally:
             # 主链路 SSE 读到这儿结束，后面就是轮询了：两段耗时分开记，才看得出
             # 时间是被「上游出图」吃掉的还是被「轮询」吃掉的。

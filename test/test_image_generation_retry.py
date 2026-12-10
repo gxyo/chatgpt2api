@@ -139,7 +139,11 @@ class ConfigRetryCountTests(unittest.TestCase):
 class GenerationRetryTests(unittest.TestCase):
     def _patches(self, tokens: list[str], stream_fn, retry_count: int):
         fake_accounts = FakeAccountService(tokens)
-        fake_config = SimpleNamespace(image_generation_retry_count=retry_count)
+        fake_config = SimpleNamespace(
+            image_generation_retry_count=retry_count,
+            # 老用例固定「不续预算」的语义；续预算的行为单独有用例覆盖。
+            image_retry_extension_secs=0,
+        )
         patcher = mock.patch.multiple(
             conversation,
             account_service=fake_accounts,
@@ -451,6 +455,36 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertEqual(outputs[-1].kind, "result")
         self.assertEqual(accounts.selected_image_tokens, ["token-a", "token-b"])
         self.assertEqual(accounts.image_results, [("token-a", False), ("token-b", True)])
+
+    def test_retry_extends_budget_once_when_budget_is_exhausted(self):
+        seen_deadlines: list[float] = []
+
+        def stream_fn(backend, request, index=1, total=1):
+            seen_deadlines.append(request.deadline)
+            if backend.access_token == "token-a":
+                raise ImagePollTimeoutError("poll timed out")
+            yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=[{"url": "ok"}])
+
+        fake_accounts = FakeAccountService(["token-a", "token-b"])
+        with mock.patch.multiple(
+            conversation,
+            account_service=fake_accounts,
+            config=SimpleNamespace(
+                image_generation_retry_count=0,
+                image_retry_extension_secs=30,
+            ),
+            stream_image_outputs=stream_fn,
+        ):
+            deadline = time.monotonic() + 0.05
+            outputs = list(conversation.stream_image_outputs_with_pool(ConversationRequest(
+                model="gpt-image-2", prompt="draw a cat", message_as_error=True, deadline=deadline,
+            )))
+
+        # 预算到点后允许续一次：第二个号仍然有机会跑，而不是直接报超时。
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertEqual(fake_accounts.selected_image_tokens, ["token-a", "token-b"])
+        self.assertEqual(len(seen_deadlines), 2)
+        self.assertGreater(seen_deadlines[1], deadline + 20)
 
     def test_text_reply_retry_reuses_request_budget(self):
         seen_deadlines = []

@@ -109,6 +109,10 @@ export type SettingsConfig = {
   /** 每天自动清理日志时是否包含注册日志。 */
   log_cleanup_include_register?: boolean | string;
   image_poll_timeout_secs?: number | string;
+  /** 单次尝试里读 SSE 等图的上限（秒），到点改走轮询。 */
+  image_stream_wait_secs?: number | string;
+  /** 换号重试时最多额外续的预算（秒），整个请求只续一次；0 表示不续。 */
+  image_retry_extension_secs?: number | string;
   image_generation_retry_count?: number | string;
   image_account_concurrency?: number | string;
   image_quota_error_message?: string;

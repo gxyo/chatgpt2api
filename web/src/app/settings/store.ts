@@ -127,6 +127,8 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     image_cleanup_keep_today: Boolean(config.image_cleanup_keep_today),
     log_cleanup_keep_today: config.log_cleanup_keep_today !== false,
     image_poll_timeout_secs: Number(config.image_poll_timeout_secs || 75),
+    image_stream_wait_secs: Number(config.image_stream_wait_secs || 40),
+    image_retry_extension_secs: Math.max(0, Math.floor(Number(config.image_retry_extension_secs ?? 30))),
     image_generation_retry_count: Math.max(0, Math.floor(Number(config.image_generation_retry_count) || 0)),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
     image_quota_error_message: String(config.image_quota_error_message || ""),
@@ -154,6 +156,8 @@ type SettingsStore = {
   setRefreshAccountIntervalMinute: (value: string) => void;
   setRefreshAllAccountsIntervalMinute: (value: string) => void;
   setImagePollTimeoutSecs: (value: string) => void;
+  setImageStreamWaitSecs: (value: string) => void;
+  setImageRetryExtensionSecs: (value: string) => void;
   setImageGenerationRetryCount: (value: string) => void;
   setImageAccountConcurrency: (value: string) => void;
   setImageQuotaErrorMessage: (value: string) => void;
@@ -243,6 +247,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         image_cleanup_keep_today: Boolean(config.image_cleanup_keep_today),
         log_cleanup_keep_today: config.log_cleanup_keep_today !== false,
         image_poll_timeout_secs: Math.max(1, Number(config.image_poll_timeout_secs) || 75),
+        image_stream_wait_secs: Math.max(1, Number(config.image_stream_wait_secs) || 40),
+        image_retry_extension_secs: Math.max(0, Math.floor(Number(config.image_retry_extension_secs ?? 30))),
         image_generation_retry_count: Math.max(0, Math.floor(Number(config.image_generation_retry_count) || 0)),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
         image_quota_error_message: String(config.image_quota_error_message || "").trim(),
@@ -299,6 +305,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImagePollTimeoutSecs: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_poll_timeout_secs: value } } : {});
+  },
+
+  setImageStreamWaitSecs: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_stream_wait_secs: value } } : {});
+  },
+
+  setImageRetryExtensionSecs: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_retry_extension_secs: value } } : {});
   },
 
   setImageGenerationRetryCount: (value) => {

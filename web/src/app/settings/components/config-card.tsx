@@ -22,6 +22,8 @@ export function ConfigCard() {
   const setRefreshAccountIntervalMinute = useSettingsStore((state) => state.setRefreshAccountIntervalMinute);
   const setRefreshAllAccountsIntervalMinute = useSettingsStore((state) => state.setRefreshAllAccountsIntervalMinute);
   const setImagePollTimeoutSecs = useSettingsStore((state) => state.setImagePollTimeoutSecs);
+  const setImageStreamWaitSecs = useSettingsStore((state) => state.setImageStreamWaitSecs);
+  const setImageRetryExtensionSecs = useSettingsStore((state) => state.setImageRetryExtensionSecs);
   const setImageGenerationRetryCount = useSettingsStore((state) => state.setImageGenerationRetryCount);
   const setImageAccountConcurrency = useSettingsStore((state) => state.setImageAccountConcurrency);
   const setImageQuotaErrorMessage = useSettingsStore((state) => state.setImageQuotaErrorMessage);
@@ -82,7 +84,31 @@ export function ConfigCard() {
               placeholder="120"
               className="h-10 rounded-xl border-neutral-200 bg-white"
             />
-            <p className="text-xs text-neutral-500">单位秒，等待上游图片结果的最长时间。</p>
+            <p className="text-xs text-neutral-500">单位秒，整个生图请求的总预算（含上传、生成、轮询、下载）。</p>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm text-neutral-700">SSE 等图上限</label>
+            <Input
+              value={String(config?.image_stream_wait_secs ?? "")}
+              onChange={(event) => setImageStreamWaitSecs(event.target.value)}
+              placeholder="40"
+              className="h-10 rounded-xl border-neutral-200 bg-white"
+            />
+            <p className="text-xs text-neutral-500">
+              单位秒，读上游 SSE 等图的最长时间；超过后改为轮询对话结果，避免把整份预算耗在不下图的流上。建议 30-40。
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm text-neutral-700">换号重试预算</label>
+            <Input
+              value={String(config?.image_retry_extension_secs ?? "")}
+              onChange={(event) => setImageRetryExtensionSecs(event.target.value)}
+              placeholder="30"
+              className="h-10 rounded-xl border-neutral-200 bg-white"
+            />
+            <p className="text-xs text-neutral-500">
+              换号重试时最多额外续的秒数（整个请求只续一次）；填 0 表示不续。
+            </p>
           </div>
           <div className="space-y-2">
             <label className="text-sm text-neutral-700">生成失败重试次数</label>
