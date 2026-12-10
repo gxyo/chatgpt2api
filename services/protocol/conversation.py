@@ -331,6 +331,9 @@ def ensure_image_deadline(deadline: float | None) -> None:
 
 
 REFERENCED_IMAGE_IDS_RE = re.compile(r'"referenced_image_ids"\s*:\s*\[([^\]]+)\]')
+# 原始 SSE payload 里内嵌 JSON 的引号可能是转义的（`\"referenced_image_ids\"`），
+# 用这个宽松版本从 payload 里取出参考图 id 列表。
+REFERENCED_IMAGE_IDS_PAYLOAD_RE = re.compile(r'referenced_image_ids[^\[\]]*\[([^\]]+)\]')
 # 检测模型返回的部分工具调用 JSON（如 {"size":"1920x1088","n":1}）
 # 这些 JSON 包含图片生成工具的参数，但没有实际生成图片
 TOOL_PARAMS_JSON_RE = re.compile(
@@ -950,6 +953,20 @@ def extract_conversation_ids(payload: str) -> tuple[str, list[str], list[str]]:
     return conversation_id, file_ids, sediment_ids
 
 
+def extract_referenced_image_ids(payload: str) -> list[str]:
+    """payload 里 `referenced_image_ids` 列出的 id：这些是输入参考图，不是生成结果。
+
+    模型把图片工具参数当正文吐出来时，会带一串参考图 id；它们和生成结果的
+    file id 格式完全一样。以前在 `tool_invoked=True` 时会被一并收进
+    `state.file_ids`，导致：等图上限被跳过、流尾多给 45s 取图宽限，甚至可能
+    把参考图当成品下载返回。
+    """
+    match = REFERENCED_IMAGE_IDS_PAYLOAD_RE.search(str(payload or ""))
+    if not match:
+        return []
+    return [item for item in REAL_IMAGE_FILE_ID_RE.findall(match.group(1)) if item]
+
+
 def is_image_tool_event(event: dict[str, Any]) -> bool:
     value = event.get("v")
     message = event.get("message") or (value.get("message") if isinstance(value, dict) else None)
@@ -996,6 +1013,10 @@ def update_conversation_state(state: ConversationState, payload: str, event: dic
         # 而跳过轮询、白换一次号。
         state.tool_invoked = True
     conversation_id, file_ids, sediment_ids = extract_conversation_ids(payload)
+    referenced_ids = set(extract_referenced_image_ids(payload))
+    if referenced_ids:
+        # 工具参数里 referenced_image_ids 是上传的参考图，不能当成生成结果。
+        file_ids = [item for item in file_ids if item not in referenced_ids]
     if conversation_id and not state.conversation_id:
         state.conversation_id = conversation_id
     # Accept file_id / sediment_id when any of:

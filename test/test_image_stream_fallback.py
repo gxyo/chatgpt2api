@@ -79,6 +79,40 @@ class ConversationStateTests(unittest.TestCase):
 
         self.assertIs(state.tool_invoked, True)
 
+    def test_referenced_image_ids_are_not_captured_as_outputs(self):
+        # 模型把工具参数当正文吐出来时，referenced_image_ids 是上传的参考图。
+        # 它们不能被当成已生成的图片，否则会跳过等图上限、白给取图宽限，
+        # 甚至把参考图当成品下载。
+        ref_id = "file_00000000" + "a" * 24
+        state = conversation.ConversationState()
+        state.tool_invoked = True
+        payload = (
+            '{"v": "{\\"size\\":\\"1024x1536\\",\\"n\\":1,'
+            '\\"referenced_image_ids\\":[\\"' + ref_id + '\\"],\\"prompt\\":null}"}'
+        )
+
+        conversation.update_conversation_state(state, payload, {"type": "conversation.delta"})
+
+        self.assertEqual(state.file_ids, [])
+        self.assertEqual(state.sediment_ids, [])
+
+    def test_generated_asset_pointer_still_captured_next_to_references(self):
+        out_id = "file_00000000" + "b" * 24
+        ref_id = "file_00000000" + "a" * 24
+        state = conversation.ConversationState()
+        payload = (
+            '{"v": {"message": {"author": {"role": "tool"}, '
+            '"metadata": {"async_task_type": "image_gen"}, '
+            '"content": {"content_type": "multimodal_text", "parts": ['
+            '{"content_type": "image_asset_pointer", "asset_pointer": "file-service://' + out_id + '"}'
+            ']}}}, "referenced_image_ids": ["' + ref_id + '"]}'
+        )
+        event = json.loads(payload)
+
+        conversation.update_conversation_state(state, payload, event)
+
+        self.assertEqual(state.file_ids, [out_id])
+
 
 class StreamWaitConfigTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
