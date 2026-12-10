@@ -138,6 +138,13 @@ IMAGE_DOWNLOAD_AUTH_CODE = "token_revoked"
 POLL_DOWNLOAD_RESERVE_SECS = 15.0
 # 换号重试最多额外续几次预算。只续一次，避免慢生成被反复放大成几分钟。
 MAX_BUDGET_EXTENSIONS = 1
+# 便宜重试（换号/握手失败，几秒内能走完）的最低剩余预算。完整重生成（轮询
+# 超时、文本回复、配置重试）仍要剩余 >= 一次续期额度；但主链路拒绝这种 3 秒
+# 就失败的重试，剩 20 多秒时完全值得再试一个号，不能因为续期已用完就放弃。
+CHEAP_RETRY_MIN_BUDGET_SECS = 8.0
+# 上游把图片工具参数当正文吐出来、且 prompt 为 null 时，通常这一轮没有真正
+# 提交生成。给一个短轮询窗口（防止偶发慢落盘），到点就换号，不按完整预算等。
+PROMPTLESS_TOOL_CALL_POLL_SECS = 20.0
 # 上游已经把图片资产 id 发进 SSE、但请求预算刚好在流尾耗尽时，给「换下载地址 +
 # 拉字节」留的宽限。图已经生成，不能因为预算到点就把成品丢掉；这段宽限只作用在
 # backend.deadline（取图），不改外层 attempt_deadline（换号重试预算）。
@@ -350,6 +357,29 @@ def is_model_text_reply_instead_of_image(message: str) -> bool:
     if TOOL_PARAMS_JSON_RE.search(message):
         return True
     return False
+
+
+PROMPTLESS_TOOL_CALL_RE = re.compile(r'"prompt"\s*:\s*null\b')
+
+
+def is_tool_call_without_prompt(message: str) -> bool:
+    """上游把图片工具参数当正文吐出来、且 `prompt` 为 null。
+
+    线上一条 10K 字符提示词的图生图就是这种形态：SSE 只回了工具参数
+    （`referenced_image_ids`、`is_style_transfer`、`prompt:null`）和预计 17.9s
+    的生图时长，没有图片 id；按完整预算轮询了 43.7s 也没等到图。
+    这种回合大概率没有真正提交生成，但仍然给一个短轮询窗口，避免偶发慢落盘
+    被误杀；到点再换号。
+    """
+    text = str(message or "")
+    if not text or not PROMPTLESS_TOOL_CALL_RE.search(text):
+        return False
+    return bool(
+        REFERENCED_IMAGE_IDS_RE.search(text)
+        or TOOL_PARAMS_JSON_RE.search(text)
+        or '"is_style_transfer"' in text
+        or '"transparent_background"' in text
+    )
 
 
 # 「模型明确说不能在这个聊天里生成图片、只能给提示词」：这是应用/文本响应，
@@ -1466,11 +1496,21 @@ def stream_image_outputs(
     # 这说明模型已发起图片生成工具调用，但 SSE 在工具完成前断开，
     # 图片可能正在异步生成中。需要使用更积极的轮询策略来获取结果。
     is_text_reply = bool(message and is_model_text_reply_instead_of_image(message))
+    # 工具参数里的 prompt 为 null：这一轮大概率没有真正开始生成，别按完整预算
+    # 轮询到超时；给一个短窗口确认没落盘就换号。
+    promptless_tool_call = bool(is_text_reply and is_tool_call_without_prompt(message))
     if is_text_reply:
         logger.info({
             "event": "image_detected_text_reply_with_ids",
             "conversation_id": conversation_id,
             "message_preview": message[:200],
+        })
+    if promptless_tool_call:
+        logger.warning({
+            "event": "image_tool_call_without_prompt",
+            "conversation_id": conversation_id,
+            "message_chars": len(message),
+            "poll_timeout_secs": PROMPTLESS_TOOL_CALL_POLL_SECS,
         })
 
     # 当检测到文本回复但 conversation_id 丢失时，尝试从最近对话列表中恢复
@@ -1553,7 +1593,17 @@ def stream_image_outputs(
     # 当检测到文本回复（含 referenced_image_ids）时仍继续轮询图片结果，
     # 但轮询预算必须尊重请求级 deadline / image_poll_timeout_secs。
     poll_timeout = config.image_poll_timeout_secs
-    if stream_capped and not file_ids and not sediment_ids and not is_text_reply:
+    if promptless_tool_call:
+        # 工具参数里 prompt=null：大概率没真正开始生成。只给一个短轮询窗口，
+        # 到点就把预算留给换号，而不是一直等到请求 deadline。
+        poll_timeout = min(float(poll_timeout), PROMPTLESS_TOOL_CALL_POLL_SECS)
+        logger.info({
+            "event": "image_promptless_tool_call_short_poll",
+            "conversation_id": conversation_id,
+            "poll_timeout_secs": poll_timeout,
+            "index": index,
+        })
+    elif stream_capped and not file_ids and not sediment_ids and not is_text_reply:
         # 流是被「等图上限」主动截断的：上游大概率还在生成，不是没开始。此时别用
         # 40s 冷轮询提前放弃，把剩余预算都给轮询，只留一点给下载/落盘。
         remaining = remaining_image_deadline_secs(request.deadline)
@@ -2632,21 +2682,26 @@ def _generate_single_image_attempts(
                 entry[key] = value
         timeline.append(entry)
 
-    def ensure_retry_budget(reason: str) -> bool:
+    def ensure_retry_budget(reason: str, min_remaining_secs: float = 0.0) -> bool:
         """换号重试前确认预算；剩得不多时最多续一次小额度。
 
         返回 True 表示可以继续重试（还有剩余预算，或刚刚续过）。
+        `min_remaining_secs`：便宜的重试（换号/握手，几秒能走完）只要剩余超过
+        这个下限就放行，不要求剩余 >= 一次续期额度；完整重生成仍按严格口径。
         只续一次：晚到的 401 / 轮询超时重试有救，慢生成也不会被放大成几分钟。
         """
         nonlocal attempt_deadline, budget_extensions
         remaining = remaining_image_deadline_secs(attempt_deadline)
         if remaining is None:
             return True
-        extension = float(getattr(config, "image_retry_extension_secs", 0) or 0)
-        if extension <= 0:
-            return remaining > 0
-        if remaining > extension:
+        cheap_floor = max(0.0, float(min_remaining_secs or 0.0))
+        if cheap_floor > 0 and remaining >= cheap_floor:
             return True
+        extension = float(getattr(config, "image_retry_extension_secs", 0) or 0)
+        if remaining > 0 and (extension <= 0 or remaining > extension):
+            return True
+        if extension <= 0:
+            return False
         if budget_extensions >= MAX_BUDGET_EXTENSIONS:
             return False
         budget_extensions += 1
@@ -2790,7 +2845,10 @@ def _generate_single_image_attempts(
         )
         if not unsupported_app and not is_retryable_image_failure(str(failure)):
             return False
-        if not ensure_retry_budget("generation_retry"):
+        # skipped_mainline 重新握手只要几秒，剩一点预算也值得换号；其它失败按
+        # 完整重生成预算判断。
+        cheap_floor = CHEAP_RETRY_MIN_BUDGET_SECS if is_skipped_mainline_error(failure) else 0.0
+        if not ensure_retry_budget("generation_retry", cheap_floor):
             diagnostics["retry_stopped"] = "request_deadline"
             mark_timeline(
                 "retry_stopped",
@@ -3470,7 +3528,7 @@ def _generate_single_image_attempts(
                         "上游返回 token 失效，已强制刷新 access token，同号重试（不消耗换号次数）",
                         reason="token_refreshed",
                     )
-                    if ensure_retry_budget("token_refreshed"):
+                    if ensure_retry_budget("token_refreshed", CHEAP_RETRY_MIN_BUDGET_SECS):
                         continue
                     # token 已经刷新成功，不能因为没预算再把号删掉；把失败直接带出去。
                     raise
@@ -3493,7 +3551,7 @@ def _generate_single_image_attempts(
                     "token 刷新后仍然失效，已把该号标记失效并立即换号（不消耗配置重试次数）",
                     reason="invalid_token",
                 )
-                if ensure_retry_budget("invalid_token"):
+                if ensure_retry_budget("invalid_token", CHEAP_RETRY_MIN_BUDGET_SECS):
                     continue
             # 如果是模型返回文本而非图片，尝试换账号重试。
             # 文本回复有两种识别方式：正文里带工具参数 JSON（旧逻辑），或上游
@@ -3731,7 +3789,7 @@ def _generate_single_image_attempts(
                         "上游返回 token 失效，已强制刷新 access token，同号重试（不消耗换号次数）",
                         reason="token_refreshed",
                     )
-                    if ensure_retry_budget("token_refreshed"):
+                    if ensure_retry_budget("token_refreshed", CHEAP_RETRY_MIN_BUDGET_SECS):
                         continue
                     # token 已刷新成功但没预算再跑一轮：不要删号，返回可读的失败。
                     raise ImageGenerationError(
@@ -3760,7 +3818,7 @@ def _generate_single_image_attempts(
                     "token 刷新后仍然失效，已把该号标记失效并立即换号（不消耗配置重试次数）",
                     reason="invalid_token",
                 )
-                if ensure_retry_budget("invalid_token"):
+                if ensure_retry_budget("invalid_token", CHEAP_RETRY_MIN_BUDGET_SECS):
                     continue
             # skipped_mainline 是 conduit 握手状态被同号并发吃掉，不是模型输出。
             # 主链路在抛 400 之前往往已经发过 message_marker / conversation.delta，
@@ -3783,7 +3841,7 @@ def _generate_single_image_attempts(
                         f"{retry_cause}（{retry_detail}）；继续换号再试",
                         reason=retry_reason if mainline_rejected else "transient_rescue",
                     )
-                    if ensure_retry_budget("transient_rescue"):
+                    if ensure_retry_budget("transient_rescue", CHEAP_RETRY_MIN_BUDGET_SECS):
                         continue
                 elif transient_attempts >= MAX_INITIAL_TRANSIENT_IMAGE_ACCOUNT_ATTEMPTS:
                     rescue_deadline = time.time() + TRANSIENT_IMAGE_RESCUE_WINDOW_SECS
@@ -3793,7 +3851,7 @@ def _generate_single_image_attempts(
                         f"{TRANSIENT_IMAGE_RESCUE_WINDOW_SECS:.0f}s 内持续换号重试",
                         reason=retry_reason,
                     )
-                    if ensure_retry_budget("transient_rescue"):
+                    if ensure_retry_budget("transient_rescue", CHEAP_RETRY_MIN_BUDGET_SECS):
                         continue
                 else:
                     mark_timeline(
@@ -3803,7 +3861,7 @@ def _generate_single_image_attempts(
                         retry_count=transient_attempts,
                         reason=retry_reason,
                     )
-                    if ensure_retry_budget("transient_upstream"):
+                    if ensure_retry_budget("transient_upstream", CHEAP_RETRY_MIN_BUDGET_SECS):
                         continue
             # TLS/SSL 连接错误：自动重试。判断用 attempt_error（上游原始异常）：
             # transient 错误早就把 last_error 洗成了「当前渠道拥堵」，拿它匹配

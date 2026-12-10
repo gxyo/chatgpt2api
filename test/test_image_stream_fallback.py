@@ -147,6 +147,49 @@ class StreamWaitCapTests(unittest.TestCase):
         self.assertEqual(getattr(raised.exception, "conversation_id", ""), "conv-9")
 
 
+class PromptlessToolCallTests(unittest.TestCase):
+    def test_tool_args_without_prompt_use_short_poll(self):
+        backend = FakeImageBackend()
+        captured: dict = {}
+
+        def fake_resolve(conversation_id, file_ids, sediment_ids, poll=True, poll_timeout_secs=None):
+            captured["timeout"] = poll_timeout_secs
+            raise ImagePollTimeoutError("image request deadline exceeded")
+
+        backend.resolve_conversation_image_urls = fake_resolve
+        text = (
+            '{"size":"1024x1536","n":1,"transparent_background":false,'
+            '"is_style_transfer":false,'
+            '"referenced_image_ids":["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],'
+            '"prompt":null}'
+        )
+
+        def fake_events(*args, **kwargs):
+            yield _event(text=text, tool_invoked=True, turn_use_case="image gen")
+
+        request = ConversationRequest(
+            model="gpt-image-2.6-flare", prompt="edit this image",
+            images=["data:image/png;base64,AA=="],
+            deadline=time.monotonic() + 120,
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            with self.assertRaises(ImagePollTimeoutError):
+                list(conversation.stream_image_outputs(backend, request))
+
+        self.assertTrue(conversation.is_tool_call_without_prompt(text))
+        # prompt 为空时不再按 120s 轮询，给 20s 短窗口确认没落盘就换号。
+        self.assertLessEqual(captured["timeout"], conversation.PROMPTLESS_TOOL_CALL_POLL_SECS)
+
+    def test_normal_tool_args_are_not_treated_as_promptless(self):
+        text = (
+            '{"size":"1024x1536","n":1,"referenced_image_ids":["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],'
+            '"prompt":"a cat"}'
+        )
+
+        self.assertFalse(conversation.is_tool_call_without_prompt(text))
+        self.assertFalse(conversation.is_tool_call_without_prompt("普通正文，没有工具参数"))
+
+
 class DownloadAuthSalvageTests(unittest.TestCase):
     def test_download_401_reresolves_url_with_refreshed_token(self):
         backend = FakeImageBackend()

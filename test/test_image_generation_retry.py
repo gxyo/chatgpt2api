@@ -13,7 +13,11 @@ from curl_cffi import requests as curl_requests
 import services.log_service as log_service_module
 from services.config import ConfigStore
 from services.log_service import LoggedCall, LogService
-from services.openai_backend_api import ImagePollTimeoutError, is_skipped_mainline_error
+from services.openai_backend_api import (
+    ImageMainlineStateError,
+    ImagePollTimeoutError,
+    is_skipped_mainline_error,
+)
 from services.stats_range import beijing_today
 from services.stats_service import ImageStatsService
 from services.protocol import conversation
@@ -505,6 +509,38 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertEqual(fake_accounts.selected_image_tokens, ["token-a", "token-b"])
         self.assertEqual(len(seen_deadlines), 2)
         self.assertGreater(seen_deadlines[1], deadline + 20)
+
+    def test_cheap_mainline_retry_uses_leftover_budget_after_extension(self):
+        # 线上场景：第 1 个号把 120s 用完后续了 30s，第 2 个号 prepare 没拿到
+        # conduit token（3 秒内失败）。只剩不到 30s、续期已用完，不能因此放弃
+        # 换第三个号——mainline 重试只要几秒。
+        import time as _time
+
+        def stream_fn(backend, request, index=1, total=1):
+            if backend.access_token == "token-a":
+                _time.sleep(2.05)
+                raise ImagePollTimeoutError("poll timed out")
+            if backend.access_token == "token-b":
+                raise ImageMainlineStateError("image prepare returned no conduit token")
+            yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=[{"url": "ok"}])
+
+        fake_accounts = FakeAccountService(["token-a", "token-b", "token-c"])
+        with mock.patch.multiple(
+            conversation,
+            account_service=fake_accounts,
+            config=SimpleNamespace(
+                image_generation_retry_count=2,
+                image_retry_extension_secs=30,
+            ),
+            stream_image_outputs=stream_fn,
+        ):
+            outputs = list(conversation.stream_image_outputs_with_pool(ConversationRequest(
+                model="gpt-image-2", prompt="draw a cat", message_as_error=True,
+                deadline=time.monotonic() + 2.0,
+            )))
+
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertEqual(fake_accounts.selected_image_tokens, ["token-a", "token-b", "token-c"])
 
     def test_text_reply_retry_reuses_request_budget(self):
         seen_deadlines = []
