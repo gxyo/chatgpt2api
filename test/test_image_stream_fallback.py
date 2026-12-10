@@ -148,6 +148,61 @@ class StreamWaitCapTests(unittest.TestCase):
 
 
 class DownloadAuthSalvageTests(unittest.TestCase):
+    def test_download_401_reresolves_url_with_refreshed_token(self):
+        backend = FakeImageBackend()
+
+        def failing_download(urls):
+            raise UpstreamHTTPError(
+                "image_download", 401,
+                {"error": {"message": "Encountered invalidated oauth token", "code": "token_revoked"}},
+            )
+
+        backend.download_image_bytes = failing_download
+        calls: dict = {}
+
+        class RefreshedBackend:
+            def __init__(self, access_token="", deadline=None):
+                self.access_token = access_token
+                self.trace_id = ""
+                self.deadline = deadline
+
+            def resolve_conversation_image_urls(
+                    self, conversation_id, file_ids, sediment_ids,
+                    poll=True, poll_timeout_secs=None,
+            ):
+                calls["resolved"] = (conversation_id, list(file_ids), list(sediment_ids), poll)
+                return ["http://img/fresh"]
+
+            def download_image_bytes(self, urls):
+                calls["urls"] = list(urls)
+                return [b"image-bytes"]
+
+        fake_accounts = SimpleNamespace(
+            refresh_access_token=lambda token, **kwargs: "token-refreshed",
+        )
+
+        def fake_events(*args, **kwargs):
+            yield _event(
+                conversation_id="conv-3",
+                file_ids=["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],
+                sediment_ids=["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],
+            )
+
+        request = ConversationRequest(
+            model="gpt-image-2", prompt="draw a cat",
+            images=["data:image/png;base64,AA=="],
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events), \
+                mock.patch.object(conversation, "account_service", fake_accounts), \
+                mock.patch.object(conversation, "OpenAIBackendAPI", RefreshedBackend):
+            outputs = list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(outputs[-1].kind, "result")
+        # 刷新 token 后重新解析了下载地址，而不是拿旧的 401 URL 再撞一次。
+        self.assertEqual(calls["resolved"][0], "conv-3")
+        self.assertFalse(calls["resolved"][3])
+        self.assertEqual(calls["urls"], ["http://img/fresh"])
+
     def test_download_401_retries_with_refreshed_token_before_switching(self):
         backend = FakeImageBackend()
 

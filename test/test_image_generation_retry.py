@@ -206,6 +206,20 @@ class GenerationRetryTests(unittest.TestCase):
         self.assertIn("#1 token-a@example.test message_retry", result["_attempts_summary"])
         self.assertIn("#2 token-b@example.test success", result["_attempts_summary"])
 
+    def test_attempt_trail_records_conversation_id(self):
+        def stream_fn(backend, request, index=1, total=1):
+            if backend.access_token == "token-a":
+                backend.image_conversation_id = "conv-a"
+                raise ImageGenerationError(IMAGE_RETRY_MESSAGE, code="upstream_error")
+            yield ImageOutput(kind="result", model=request.model, index=index, total=total, data=[{"url": "ok"}])
+
+        outputs, _ = self._run(["token-a", "token-b"], stream_fn, 1)
+
+        attempts = conversation.collect_image_outputs(outputs)["_attempts"]
+        # 失败那次尝试的对话 id 要进日志，才能回上游查「图到底有没有生成」。
+        self.assertEqual(attempts[0]["conversation_id"], "conv-a")
+        self.assertNotIn("conversation_id", attempts[1])
+
     def test_collect_does_not_repeat_chunk_trails(self):
         # 每张图的每个 chunk（progress / result）都带一份完整轨迹。以前按 chunk
         # 逐个拼接，同一张图 A→B 的轨迹会被拼成 A→B→A→B…，日志里一次请求能

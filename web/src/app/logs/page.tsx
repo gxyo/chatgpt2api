@@ -151,6 +151,8 @@ type AttemptStep = {
   marks: string[];
   durationMs: number | null;
   error: string;
+  /** 这次尝试走到过的主链路对话 id，用来回上游查「图到底有没有生成」。 */
+  conversationId?: string;
   /** 上游完整原文（文本回复正文 / 原生报错），长文本在日志页可展开。 */
   upstreamText?: string;
 };
@@ -237,6 +239,7 @@ function parseStructuredAttemptGroups(value: unknown[]): AttemptGroup[] {
       marks,
       durationMs: typeof item.dur_ms === "number" ? item.dur_ms : null,
       error: typeof item.error === "string" ? item.error : "",
+      conversationId: typeof item.conversation_id === "string" ? item.conversation_id : "",
       upstreamText: typeof item.upstream_text === "string" ? item.upstream_text : "",
     };
     const key = Number.isFinite(imageIndex) && imageIndex > 0 ? imageIndex : 1;
@@ -1296,6 +1299,11 @@ function LogsContent() {
                                       <span className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-neutral-400">
                                         {formatAttemptDuration(step.durationMs)}
                                       </span>
+                                      {step.conversationId ? (
+                                        <p className="w-full font-mono text-[11px] leading-4 break-all text-neutral-400">
+                                          对话 {step.conversationId}
+                                        </p>
+                                      ) : null}
                                       {step.error ? <p className="w-full leading-5 text-neutral-500">{step.error}</p> : null}
                                       {step.upstreamText && step.upstreamText.trim() !== step.error.trim() ? (
                                         <UpstreamTextBlock text={step.upstreamText} />

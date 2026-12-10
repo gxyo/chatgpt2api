@@ -1252,6 +1252,9 @@ def stream_image_outputs(
                 stream_wait_secs=getattr(config, "image_stream_wait_secs", None),
         ):
             last = event
+            if event.get("conversation_id") and not getattr(backend, "image_conversation_id", ""):
+                # 失败时尝试轨迹要能直接点回上游对话。
+                setattr(backend, "image_conversation_id", str(event.get("conversation_id")))
             if event.get("file_ids") or event.get("sediment_ids"):
                 # 告诉 backend 的逐行检查：已经有资产了，不能再按等图上限截断流。
                 setattr(backend, "image_asset_seen", True)
@@ -1686,11 +1689,37 @@ def stream_image_outputs(
                             deadline=getattr(backend, "deadline", None),
                         )
                         retry_backend.trace_id = getattr(backend, "trace_id", "")
-                        image_bytes = retry_backend.download_image_bytes(image_urls)
+                        retry_urls = list(image_urls)
+                        re_resolved = False
+                        if conversation_id and (file_ids or sediment_ids):
+                            # 下载地址可能是按账号/时刻签发的，刷新 token 后沿用它仍会
+                            # 401。拿新 token 重新解析一次下载地址再取字节。
+                            try:
+                                fresh_urls = retry_backend.resolve_conversation_image_urls(
+                                    conversation_id, file_ids, sediment_ids, poll=False,
+                                )
+                                if fresh_urls:
+                                    retry_urls = fresh_urls
+                                    re_resolved = True
+                                    logger.info({
+                                        "event": "image_download_url_reresolved",
+                                        "conversation_id": conversation_id,
+                                        "url_count": len(fresh_urls),
+                                        "index": index,
+                                    })
+                            except Exception as resolve_exc:
+                                logger.warning({
+                                    "event": "image_download_url_reresolve_failed",
+                                    "conversation_id": conversation_id,
+                                    "error": str(resolve_exc)[:200],
+                                    "index": index,
+                                })
+                        image_bytes = retry_backend.download_image_bytes(retry_urls)
                         logger.info({
                             "event": "image_download_after_refresh_ok",
                             "conversation_id": conversation_id,
-                            "url_count": len(image_urls),
+                            "url_count": len(retry_urls),
+                            "re_resolved": re_resolved,
                             "index": index,
                         })
                     except Exception as retry_exc:
@@ -2235,6 +2264,12 @@ def _resolve_attempt_fields(backend: Any) -> dict[str, Any]:
     return fields
 
 
+def _attempt_conversation_fields(backend: Any) -> dict[str, Any]:
+    """本次尝试走到过的主链路对话 id，随 attempts[n] 一起导出。"""
+    conversation_id = str(getattr(backend, "image_conversation_id", "") or "").strip()
+    return {"conversation_id": conversation_id} if conversation_id else {}
+
+
 # 上游 SSE 最近几条原始事件：失败时随诊断/异常 body 进调用日志。
 # 之前只记录解析后的 state.text，上游到底发了什么（HTTP 错误被 SSE 包装、patch
 # 事件把报错塞进正文等）在日志里完全看不到。条数和长度都要截断，避免刷爆日志。
@@ -2653,13 +2688,21 @@ def _generate_single_image_attempts(
         if attempt_outcome == "success":
             # 成功路径没有异常带着 diagnostics 出去，这份快照注定被丢掉；
             # 跳过号池快照（要抢号池锁）省点开销。之后的尝试失败时会重新算。
-            _finish_image_attempt(attempt, attempt_outcome, attempt_error, **_resolve_attempt_fields(backend))
+            _finish_image_attempt(
+                attempt, attempt_outcome, attempt_error,
+                **_resolve_attempt_fields(backend), **_attempt_conversation_fields(backend),
+            )
             return
         conduit = _conduit_state(backend)
         # 握手/主链路现场同时挂到这一条尝试记录上，尝试轨迹那一行才有东西可写。
         _finish_image_attempt(
             attempt, attempt_outcome, attempt_error,
-            **conduit, **attempt_extra, **_resolve_attempt_fields(backend),
+            **{
+                **conduit,
+                **attempt_extra,
+                **_resolve_attempt_fields(backend),
+                **_attempt_conversation_fields(backend),
+            },
         )
         # 换号重试在异常分支里就已经续了预算，这里读 attempt_deadline 会永远显示
         # 「剩余一整个预算」；优先用续期前记下的真实剩余。

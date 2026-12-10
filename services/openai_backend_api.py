@@ -313,6 +313,9 @@ class OpenAIBackendAPI:
         # SSE 里是否已经出现过图片资产 id。出现了就不能再按「等图超时」截断流：
         # 图已经生成，剩下的只是取图，丢流等于丢成品。
         self.image_asset_seen = False
+        # 本次尝试走到过的主链路对话 id。失败日志的「尝试轨迹」要能直接定位到
+        # 上游那个对话（尤其是「图生成了但下载 401」这种），不能只留在容器日志里。
+        self.image_conversation_id = ""
         # 轮询进行中的实时现场。请求级 deadline 常常是在轮询的 sleep 里撞上的，
         # 那个异常由 `_remaining_deadline_secs()` 抛，拿不到局部变量；把现场挂在
         # 实例上，超时异常就能带着查询次数/耗时/最后状态一起出日志。
