@@ -65,6 +65,21 @@ def _event(**overrides):
     return event
 
 
+class ConversationStateTests(unittest.TestCase):
+    def test_image_gen_estimated_duration_marks_tool_invoked(self):
+        # 上游只发 image_gen_estimated_duration_ms、没有 server_ste_metadata 时，
+        # 也要认成「图片工具已开始」，否则等图上限截断后会被误判成没起图而换号。
+        state = conversation.ConversationState()
+        payload = (
+            '{"v": [{"p": "/message/metadata", "o": "append", '
+            '"v": {"image_gen_estimated_duration_ms": 45000}}]}'
+        )
+
+        conversation.update_conversation_state(state, payload)
+
+        self.assertIs(state.tool_invoked, True)
+
+
 class StreamWaitConfigTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

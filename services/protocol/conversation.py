@@ -960,6 +960,11 @@ def update_conversation_state(state: ConversationState, payload: str, event: dic
         # 不会带这一层，用它给「超时前一个图片 id 都没给」的情况兜底分类。
         # 先做大小写敏感的廉价判断，避免每个事件都对整段 payload 调 lower()。
         state.app_ui_marker = True
+    if state.tool_invoked is not True and '"image_gen_estimated_duration_ms"' in payload:
+        # 上游只有在图片工具真正开始生成后才会写这个元数据。部分流只发这条
+        # patch、不单独发 server_ste_metadata，不能因此误判成「这轮没开始生图」
+        # 而跳过轮询、白换一次号。
+        state.tool_invoked = True
     conversation_id, file_ids, sediment_ids = extract_conversation_ids(payload)
     if conversation_id and not state.conversation_id:
         state.conversation_id = conversation_id
