@@ -219,6 +219,29 @@ class StreamWaitCapTests(unittest.TestCase):
 
         self.assertEqual(getattr(raised.exception, "conversation_id", ""), "conv-9")
 
+    def test_app_marker_with_message_but_unknown_tool_state_still_polls(self):
+        # tool_invoked 未知时不能把带一句文案的 app marker 直接判死：
+        # 线上有 app_ui_marker=true、无 id、但轮询后成功出图的案例。
+        backend = FakeImageBackend()
+
+        text = (
+            '{"size":"1024x1024","n":1,"referenced_image_ids":'
+            '["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],"prompt":null}'
+        )
+
+        def fake_events(*args, **kwargs):
+            yield _event(
+                text=text, app_ui_marker=True,
+                tool_invoked=None, turn_use_case="image gen",
+            )
+
+        request = ConversationRequest(model="gpt-image-2", prompt="draw a cat")
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            outputs = list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(outputs[-1].kind, "result")
+        self.assertEqual(backend.downloaded, [["http://img/1"]])
+
 
 class UnsupportedRefusalTests(unittest.TestCase):
     REFUSAL = (

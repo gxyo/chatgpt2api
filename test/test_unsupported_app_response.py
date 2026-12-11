@@ -185,6 +185,17 @@ class StreamUnsupportedAppResponseTests(unittest.TestCase):
         with self.assertRaises(ImagePollTimeoutError):
             self._run(events())
 
+    def test_app_marker_with_short_message_and_tool_invoked_is_unsupported(self):
+        # 线上 1088x1920 那批：SSE 3 秒结束、51 字文案、app_ui_marker=true、
+        # tool_invoked=true、turn_use_case=image gen、没有任何图片 id。
+        with self.assertRaises(ImageUnsupportedAppResponseError):
+            self._run([_event(
+                text="Here is the image you asked for, rendered with the app.",
+                app_ui_marker=True,
+                tool_invoked=True,
+                turn_use_case="image gen",
+            )])
+
     def test_normal_text_reply_still_becomes_a_message(self):
         outputs = self._run([_event(text="已将圣诞镂空桌布融入美式客厅。")])
 

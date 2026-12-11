@@ -1544,16 +1544,20 @@ def stream_image_outputs(
     # 上游没出图，而是回了应用/拒绝类文本：不轮询，直接抛给外层中断并换号重试。
     # 放在 blocked 之后，内容审核拒绝仍然走上面的策略拦截分支。
     unsupported_reason = unsupported_app_response_reason(message)
-    marker_only = (
-        not message
-        and bool(last.get("app_ui_marker"))
-        and last.get("turn_use_case") != "image gen"
+    # 正常成功的流即使带 opGenui 标记也会同时带图片 id；没有 id 且标记为真的，
+    # 基本都是应用/UI 响应。带一句短文案、且上游已经报告图片工具开始的
+    # （tool_invoked=true）同样按应用响应处理，避免白轮询 40s×N；空消息的旧
+    # 形态继续保留。tool_invoked 未知时不扩大判定，留给轮询兜底。
+    app_ui_response = (
+        bool(last.get("app_ui_marker"))
+        and not is_content_policy_error(message)
+        and (not message or last.get("tool_invoked") is True)
     )
     unsupported_app_response = (
         not file_ids
         and not sediment_ids
         and not is_content_policy_error(message)
-        and (bool(unsupported_reason) or marker_only)
+        and (bool(unsupported_reason) or app_ui_response)
     )
     if unsupported_app_response:
         logger.warning({
