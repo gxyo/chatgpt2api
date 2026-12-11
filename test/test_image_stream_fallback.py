@@ -181,6 +181,56 @@ class StreamWaitCapTests(unittest.TestCase):
         self.assertEqual(getattr(raised.exception, "conversation_id", ""), "conv-9")
 
 
+class UnsupportedRefusalTests(unittest.TestCase):
+    REFUSAL = (
+        "I can’t generate the image directly in this chat.\n\n"
+        "Your specified design is clear:\n- **Canvas:** 1152 × 1536 px (3:4 vertical).\n"
+        "- **Exact text:** WATCH THE FULL SERIES FREE"
+    )
+
+    def test_english_curly_apostrophe_refusal_is_detected(self):
+        self.assertEqual(
+            conversation.unsupported_app_response_reason(self.REFUSAL),
+            "refusal_prompt",
+        )
+
+    def test_english_refusal_raises_retryable_unsupported_response(self):
+        backend = FakeImageBackend()
+
+        def fake_events(*args, **kwargs):
+            yield _event(text=self.REFUSAL, tool_invoked=False, turn_use_case="text")
+
+        request = ConversationRequest(
+            model="gpt-image-2.5-sunburst", prompt="make a poster",
+            size="1152x1536",
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            with self.assertRaises(conversation.ImageUnsupportedAppResponseError) as raised:
+                list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(raised.exception.code, conversation.UNSUPPORTED_APP_RESPONSE_CODE)
+
+    def test_plain_text_message_is_marked_as_text_reply(self):
+        # 文生图上游只回普通正文（不是拒绝、不是管道错误）时，也要按
+        # text_reply 交给外层换号重试，而不是当成内容违规直接返回给用户。
+        backend = FakeImageBackend()
+        plain = "Here is a detailed description of the scene you asked for."
+
+        def fake_events(*args, **kwargs):
+            yield _event(text=plain, tool_invoked=False, turn_use_case="text")
+
+        request = ConversationRequest(
+            model="gpt-image-2.5-sunburst", prompt="make a poster",
+            size="1152x1536",
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            outputs = list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(outputs[-1].kind, "message")
+        self.assertTrue(outputs[-1].text_reply)
+        self.assertFalse(outputs[-1].plumbing_error)
+
+
 class PromptlessToolCallTests(unittest.TestCase):
     def test_tool_args_without_prompt_use_short_poll(self):
         backend = FakeImageBackend()

@@ -389,7 +389,9 @@ def is_tool_call_without_prompt(message: str) -> bool:
 # 不是内容审核拒绝，也不是普通的文字回复。
 _UNSUPPORTED_IMAGE_REFUSAL_RE = re.compile(
     r"(?:无法|不能|没法)[^。\n]{0,24}(?:直接)?(?:生成|创建|绘制|画)[^。\n]{0,8}(?:图片|图像|图)"
-    r"|(?:cannot|can't|can not|unable to)\s+(?:directly\s+)?(?:generate|create|draw)\s+(?:an?\s+)?(?:image|picture)",
+    # 英文拒绝常带弯引号（can’t）和定冠词（generate the image），两者都要认。
+    r"|(?:cannot|can['’‘]t|can not|unable to)\s+(?:directly\s+)?"
+    r"(?:generate|create|draw)\s+(?:(?:an?|the)\s+)?(?:images?|pictures?)",
     re.IGNORECASE,
 )
 _UNSUPPORTED_REFUSAL_CONTEXT = (
@@ -447,7 +449,7 @@ def is_unsupported_app_response(message: str) -> bool:
 # 每个 delta 都跑完整正则代价太大；只有 delta 里出现这些词时才检查累计文本。
 _UNSUPPORTED_DELTA_TRIGGER_RE = re.compile(
     r"无法|不能|没法|生成图片|生成图像|提示词|library|asyncimage|writingblock"
-    r"|can't|cannot|can not|unable|opgenui",
+    r"|can['’‘]t|cannot|can not|unable|opgenui",
     re.IGNORECASE,
 )
 
@@ -1508,8 +1510,14 @@ def stream_image_outputs(
         )
     should_poll_for_image = bool(request.images) or last.get("turn_use_case") == "image gen"
     if message and not file_ids and not sediment_ids and not should_poll_for_image:
+        # 文生图（没有参考图）上游只回了正文时也按「文本回复」交给外层：
+        # 以前这条 yield 没带 text_reply，外层会把所有这种正文都当内容违规，
+        # 既不换号重试、又把模型原话当错误返回给用户。
+        message_plumbing = _plumbing_message_body(message)
         yield ImageOutput(kind="message", model=request.model, index=index, total=total,
                           text=sanitize_image_error_text(message), conversation_id=conversation_id,
+                          text_reply=message_plumbing is None,
+                          plumbing_error=message_plumbing is not None,
                           upstream_model_slug=upstream_model_slug)
         return
 
