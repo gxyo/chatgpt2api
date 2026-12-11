@@ -2901,6 +2901,23 @@ class OpenAIBackendAPI:
         if entry not in failures and len(failures) < 8:
             failures.append(entry)
 
+    @staticmethod
+    def _resolve_failures_all_auth(diagnostics: Dict[str, Any]) -> bool:
+        """直接解析一个 URL 都没拿到时，判断失败原因是不是 token 被吊销。
+
+        同一个死 token 再回退轮询也只会继续 401；线上一条图生图因此白等
+        10.7s 才换号。识别到 401/token_revoked 就直接抛给外层，立即换号。
+        """
+        failures = diagnostics.get("resolve_failures")
+        if not isinstance(failures, list) or not failures:
+            return False
+        auth_hits = 0
+        for item in failures:
+            reason = str((item or {}).get("reason") or "").lower()
+            if "status=401" in reason or "token_revoked" in reason or "invalidated oauth token" in reason:
+                auth_hits += 1
+        return auth_hits == len(failures)
+
     def resolve_conversation_image_urls(
             self,
             conversation_id: str,
@@ -2944,6 +2961,18 @@ class OpenAIBackendAPI:
                 return urls
             direct_empty = True
             diagnostics["resolve_direct"] = "empty"
+            if self._resolve_failures_all_auth(diagnostics):
+                logger.warning({
+                    "event": "image_resolve_auth_failed_skip_poll",
+                    "conversation_id": conversation_id,
+                    "file_ids": file_ids,
+                    "sediment_ids": sediment_ids,
+                    "resolve_failures": diagnostics.get("resolve_failures"),
+                    "note": "直接解析全部 401/token_revoked，回退轮询必然同样失败，立即换号",
+                })
+                raise InvalidAccessTokenError(
+                    "image resolve failed: upstream token invalidated",
+                )
             logger.warning({
                 "event": "image_resolve_direct_empty_fallback_poll",
                 "conversation_id": conversation_id,

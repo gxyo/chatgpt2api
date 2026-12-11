@@ -12,6 +12,8 @@ from services.config import ConfigStore
 from services.openai_backend_api import (
     ImagePollTimeoutError,
     ImageStreamWaitTimeout,
+    InvalidAccessTokenError,
+    OpenAIBackendAPI,
 )
 from services.protocol import conversation
 from services.protocol.conversation import ConversationRequest
@@ -366,6 +368,59 @@ class PromptlessToolCallTests(unittest.TestCase):
 
         self.assertFalse(conversation.is_tool_call_without_prompt(text))
         self.assertFalse(conversation.is_tool_call_without_prompt("普通正文，没有工具参数"))
+
+
+class ResolveAuthAbortTests(unittest.TestCase):
+    def _backend(self):
+        return OpenAIBackendAPI(access_token="")
+
+    def test_all_auth_failures_skip_fallback_poll(self):
+        backend = self._backend()
+
+        def fake_resolve(conversation_id, file_ids, sediment_ids):
+            backend.image_resolve_diagnostics.setdefault("resolve_failures", []).append({
+                "source": "file",
+                "id": "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa",
+                "reason": "UpstreamHTTPError('... status=401, code=token_revoked ...')",
+            })
+            return []
+
+        with mock.patch.object(backend, "_resolve_image_urls", fake_resolve), \
+                mock.patch.object(
+                    backend, "_poll_image_results",
+                    side_effect=AssertionError("401 之后不应再回退轮询"),
+                ):
+            with self.assertRaises(InvalidAccessTokenError):
+                backend.resolve_conversation_image_urls(
+                    "conv-1", ["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"], [], poll_timeout_secs=10,
+                )
+
+    def test_non_auth_failures_still_fall_back_to_poll(self):
+        backend = self._backend()
+        calls: dict = {}
+        attempts = []
+
+        def fake_resolve(conversation_id, file_ids, sediment_ids):
+            attempts.append(1)
+            if len(attempts) == 1:
+                backend.image_resolve_diagnostics.setdefault("resolve_failures", []).append({
+                    "source": "file", "id": "file_x", "reason": "status=404 not found",
+                })
+                return []
+            return ["http://img/after-poll"]
+
+        def fake_poll(*args, **kwargs):
+            calls["polled"] = True
+            return [], []
+
+        with mock.patch.object(backend, "_resolve_image_urls", fake_resolve), \
+                mock.patch.object(backend, "_poll_image_results", fake_poll):
+            urls = backend.resolve_conversation_image_urls(
+                "conv-1", ["file_x"], [], poll_timeout_secs=10,
+            )
+
+        self.assertTrue(calls.get("polled"))
+        self.assertEqual(urls, ["http://img/after-poll"])
 
 
 class DownloadAuthSalvageTests(unittest.TestCase):
