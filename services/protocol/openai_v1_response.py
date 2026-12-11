@@ -424,7 +424,9 @@ def response_events(body: dict[str, Any]) -> Iterator[dict[str, Any]]:
         quality=str(tool.get("quality") or "auto"),
         response_format="b64_json",
         images=images,
-        deadline=image_request_deadline(body.get("timeout_secs")),
+        deadline=image_request_deadline(
+            body.get("timeout_secs"), size=tool.get("size"), image_count=len(images or []),
+        ),
     ))
     yield from stream_image_response(image_outputs, prompt, model, input_image_tokens, tool.get("size"), str(tool.get("quality") or "auto"))
 

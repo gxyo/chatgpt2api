@@ -31,7 +31,7 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
         response_format=response_format,
         base_url=base_url,
         message_as_error=True,
-        deadline=image_request_deadline(body.get("timeout_secs")),
+        deadline=image_request_deadline(body.get("timeout_secs"), size=size, n=n),
         progress_callback=progress_callback,
     ))
     if body.get("stream"):

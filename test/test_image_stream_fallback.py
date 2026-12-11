@@ -114,6 +114,45 @@ class ConversationStateTests(unittest.TestCase):
         self.assertEqual(state.file_ids, [out_id])
 
 
+class RequestBudgetTests(unittest.TestCase):
+    def test_heavy_requests_get_more_budget(self):
+        with mock.patch.object(conversation, "config", SimpleNamespace(image_poll_timeout_secs=120)):
+            self.assertEqual(conversation.image_request_budget_secs("1024x1024", 0), 120)
+            # 4096² 单独 +45s。
+            self.assertEqual(conversation.image_request_budget_secs("4096x4096", 0), 165)
+            # 大尺寸 + 多参考图封顶 180s。
+            self.assertEqual(conversation.image_request_budget_secs("4096x4096", 2), 180)
+            self.assertEqual(conversation.image_request_budget_secs("4096x4096", 5), 180)
+            # 多参考图对普通尺寸也放宽：5 张 -> +45s。
+            self.assertEqual(conversation.image_request_budget_secs("1024x1024", 5), 165)
+            # auto / 比例尺寸按基础预算。
+            self.assertEqual(conversation.image_request_budget_secs("auto", 1), 120)
+            self.assertEqual(conversation.image_request_budget_secs("3:4", 1), 120)
+
+    def test_deadline_uses_request_shape_when_no_explicit_timeout(self):
+        with mock.patch.object(conversation, "config", SimpleNamespace(image_poll_timeout_secs=120)):
+            deadline = conversation.image_request_deadline(None, size="4096x4096", image_count=2)
+        remaining = conversation.remaining_image_deadline_secs(deadline)
+        self.assertGreater(remaining, 170)
+        self.assertLessEqual(remaining, 180)
+
+    def test_extract_image_estimated_duration_both_shapes(self):
+        self.assertEqual(
+            conversation.extract_image_estimated_duration_ms(
+                '{"v": {"image_gen_estimated_duration_ms": 45000}}'
+            ),
+            45000,
+        )
+        self.assertEqual(
+            conversation.extract_image_estimated_duration_ms(
+                '{"v": [{"p": "/message/metadata/image_gen_estimated_duration_ms", '
+                '"o": "replace", "v": 15651}]}'
+            ),
+            15651,
+        )
+        self.assertEqual(conversation.extract_image_estimated_duration_ms("no estimate here"), 0)
+
+
 class StreamWaitConfigTests(unittest.TestCase):
     def test_defaults_and_clamping(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -249,7 +288,10 @@ class PromptlessToolCallTests(unittest.TestCase):
         )
 
         def fake_events(*args, **kwargs):
-            yield _event(text=text, tool_invoked=True, turn_use_case="image gen")
+            yield _event(
+                text=text, tool_invoked=True, turn_use_case="image gen",
+                image_estimated_duration_ms=17234,
+            )
 
         request = ConversationRequest(
             model="gpt-image-2.6-flare", prompt="edit this image",
@@ -261,8 +303,37 @@ class PromptlessToolCallTests(unittest.TestCase):
                 list(conversation.stream_image_outputs(backend, request))
 
         self.assertTrue(conversation.is_tool_call_without_prompt(text))
-        # prompt 为空时不再按 120s 轮询，给 20s 短窗口确认没落盘就换号。
-        self.assertLessEqual(captured["timeout"], conversation.PROMPTLESS_TOOL_CALL_POLL_SECS)
+        # 预计 17.2s -> 短窗口按 1.5× + 5s ≈ 30.9s，而不是直接 20s 放弃。
+        self.assertGreater(captured["timeout"], 30.0)
+        self.assertLessEqual(captured["timeout"], conversation.PROMPTLESS_TOOL_CALL_POLL_MAX_SECS)
+
+    def test_promptless_without_estimate_uses_default_window(self):
+        backend = FakeImageBackend()
+        captured: dict = {}
+
+        def fake_resolve(conversation_id, file_ids, sediment_ids, poll=True, poll_timeout_secs=None):
+            captured["timeout"] = poll_timeout_secs
+            raise ImagePollTimeoutError("image request deadline exceeded")
+
+        backend.resolve_conversation_image_urls = fake_resolve
+        text = (
+            '{"size":"1024x1536","n":1,"referenced_image_ids":'
+            '["file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"],"prompt":null}'
+        )
+
+        def fake_events(*args, **kwargs):
+            yield _event(text=text, tool_invoked=True, turn_use_case="image gen")
+
+        request = ConversationRequest(
+            model="gpt-image-2.6-flare", prompt="edit this image",
+            images=["data:image/png;base64,AA=="],
+            deadline=time.monotonic() + 120,
+        )
+        with mock.patch.object(conversation, "conversation_events", fake_events):
+            with self.assertRaises(ImagePollTimeoutError):
+                list(conversation.stream_image_outputs(backend, request))
+
+        self.assertEqual(captured["timeout"], conversation.PROMPTLESS_TOOL_CALL_POLL_SECS)
 
     def test_normal_tool_args_are_not_treated_as_promptless(self):
         text = (

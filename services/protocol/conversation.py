@@ -144,7 +144,9 @@ MAX_BUDGET_EXTENSIONS = 1
 CHEAP_RETRY_MIN_BUDGET_SECS = 8.0
 # 上游把图片工具参数当正文吐出来、且 prompt 为 null 时，通常这一轮没有真正
 # 提交生成。给一个短轮询窗口（防止偶发慢落盘），到点就换号，不按完整预算等。
-PROMPTLESS_TOOL_CALL_POLL_SECS = 20.0
+# 有上游预计时长时按 `1.5×预计 + 5s` 放大（30~60s）；没有时用这个默认值。
+PROMPTLESS_TOOL_CALL_POLL_SECS = 30.0
+PROMPTLESS_TOOL_CALL_POLL_MAX_SECS = 60.0
 # 上游已经把图片资产 id 发进 SSE、但请求预算刚好在流尾耗尽时，给「换下载地址 +
 # 拉字节」留的宽限。图已经生成，不能因为预算到点就把成品丢掉；这段宽限只作用在
 # backend.deadline（取图），不改外层 attempt_deadline（换号重试预算）。
@@ -297,11 +299,51 @@ def transient_rescue_wait(deadline: float, attempt: int, request_deadline: float
     return time.time() < deadline
 
 
-def image_request_deadline(timeout_secs: object = None) -> float:
+# 「重请求」的预算上限：大尺寸 / 多参考图的图生图，上游生成经常要 2 分钟以上。
+HEAVY_IMAGE_BUDGET_CAP_SECS = 180
+_SIZE_WH_RE = re.compile(r"^\s*(\d+)\s*[xX*×]\s*(\d+)\s*$")
+
+
+def image_size_pixels(size: object) -> int | None:
+    """把 `4096x4096` 这类尺寸换成像素数；`auto` / `3:4` 返回 None。"""
+    match = _SIZE_WH_RE.match(str(size or ""))
+    if not match:
+        return None
+    return int(match.group(1)) * int(match.group(2))
+
+
+def image_request_budget_secs(size: object = None, image_count: int = 0, n: int = 1) -> int:
+    """按请求复杂度给总预算（秒）。
+
+    基础预算来自设置页的「图片轮询超时」；大尺寸（>= 8MP，含 4096²）和多张
+    参考图（2 张起）额外放宽，最多 180s。线上失败重请求集中在 4096x4096 + 2 张
+    参考图、sunburst 模型 + 4~5 张参考图，120s + 30s 续期不够多账号重试。
+    """
+    base = int(config.image_poll_timeout_secs)
+    budget = base
+    pixels = image_size_pixels(size)
+    if pixels is not None and pixels >= 8_000_000:
+        budget += 45
+    try:
+        refs = int(image_count or 0)
+    except (TypeError, ValueError):
+        refs = 0
+    if refs >= 2:
+        budget += min(45, 15 * (refs - 1))
+    return max(base, min(budget, HEAVY_IMAGE_BUDGET_CAP_SECS))
+
+
+def image_request_deadline(
+        timeout_secs: object = None,
+        *,
+        size: object = None,
+        image_count: int = 0,
+        n: int = 1,
+) -> float:
     try:
         seconds = float(timeout_secs)
     except (TypeError, ValueError):
-        seconds = float(config.image_poll_timeout_secs)
+        seconds = float(image_request_budget_secs(size=size, image_count=image_count, n=n))
     return time.monotonic() + max(0.001, seconds)
 
 
@@ -707,6 +749,9 @@ class ConversationState:
     # 上游回的是 ChatGPT 应用/生成式 UI（payload 里出现 opGenui），不是普通图片结果。
     # 只在「零图片 id + 超时」的兜底判断里用，避免把普通的富文本消息误判成应用响应。
     app_ui_marker: bool = False
+    # 上游 patch 里给出的预计生图时长（毫秒）。工具参数 prompt 为空的回合用它
+    # 决定短轮询窗口：预计 45s 就别 20s 就放弃。
+    image_estimated_duration_ms: int = 0
 
 
 @dataclass
@@ -1003,17 +1048,39 @@ def _is_user_message_event(event: dict[str, Any]) -> bool:
     return False
 
 
+_IMAGE_ESTIMATE_RE = re.compile(r"image_gen_estimated_duration_ms\D{0,60}?(\d{3,7})")
+
+
+def extract_image_estimated_duration_ms(payload: str) -> int:
+    """从 SSE payload 里取上游预计的生图时长（毫秒）。
+
+    上游有两种写法：metadata 对象里 `"image_gen_estimated_duration_ms": 45000`，
+    或 patch 数组里 `"p": ".../image_gen_estimated_duration_ms", "v": 15651`。
+    后者 key 在路径字符串里、数字在 60 字符内，用宽松匹配统一处理。
+    """
+    match = _IMAGE_ESTIMATE_RE.search(str(payload or ""))
+    if not match:
+        return 0
+    try:
+        value = int(match.group(1))
+    except ValueError:
+        return 0
+    return value if 0 < value <= 600_000 else 0
+
+
 def update_conversation_state(state: ConversationState, payload: str, event: dict[str, Any] | None = None) -> None:
     if not state.app_ui_marker and ("opGenui" in payload or "opgenui" in payload):
         # Create Pet / 应用类响应会在 DIL 代码里读 appData.opGenui。普通图片结果
         # 不会带这一层，用它给「超时前一个图片 id 都没给」的情况兜底分类。
         # 先做大小写敏感的廉价判断，避免每个事件都对整段 payload 调 lower()。
         state.app_ui_marker = True
-    if state.tool_invoked is not True and '"image_gen_estimated_duration_ms"' in payload:
+    estimated_ms = extract_image_estimated_duration_ms(payload)
+    if estimated_ms > 0:
         # 上游只有在图片工具真正开始生成后才会写这个元数据。部分流只发这条
         # patch、不单独发 server_ste_metadata，不能因此误判成「这轮没开始生图」
         # 而跳过轮询、白换一次号。
         state.tool_invoked = True
+        state.image_estimated_duration_ms = estimated_ms
     conversation_id, file_ids, sediment_ids = extract_conversation_ids(payload)
     referenced_ids = set(extract_referenced_image_ids(payload))
     if referenced_ids:
@@ -1075,6 +1142,7 @@ def conversation_base_event(event_type: str, state: ConversationState, **extra: 
         "plan_type": state.plan_type,
         "product_experience": state.product_experience,
         "app_ui_marker": state.app_ui_marker,
+        "image_estimated_duration_ms": state.image_estimated_duration_ms,
         **extra,
     }
 
@@ -1539,6 +1607,7 @@ def stream_image_outputs(
             "event": "image_tool_call_without_prompt",
             "conversation_id": conversation_id,
             "message_chars": len(message),
+            "estimated_ms": last.get("image_estimated_duration_ms") or 0,
             "poll_timeout_secs": PROMPTLESS_TOOL_CALL_POLL_SECS,
         })
 
@@ -1624,12 +1693,25 @@ def stream_image_outputs(
     poll_timeout = config.image_poll_timeout_secs
     if promptless_tool_call:
         # 工具参数里 prompt=null：大概率没真正开始生成。只给一个短轮询窗口，
-        # 到点就把预算留给换号，而不是一直等到请求 deadline。
-        poll_timeout = min(float(poll_timeout), PROMPTLESS_TOOL_CALL_POLL_SECS)
+        # 到点就把预算留给换号，而不是一直等到请求 deadline。窗口按上游
+        # 预计时长放大，避免「预计 45s 却 20s 就放弃」。
+        try:
+            estimated_ms = int(last.get("image_estimated_duration_ms") or 0)
+        except (TypeError, ValueError):
+            estimated_ms = 0
+        if estimated_ms > 0:
+            short_timeout = max(
+                PROMPTLESS_TOOL_CALL_POLL_SECS,
+                min(PROMPTLESS_TOOL_CALL_POLL_MAX_SECS, estimated_ms / 1000.0 * 1.5 + 5.0),
+            )
+        else:
+            short_timeout = PROMPTLESS_TOOL_CALL_POLL_SECS
+        poll_timeout = min(float(poll_timeout), short_timeout)
         logger.info({
             "event": "image_promptless_tool_call_short_poll",
             "conversation_id": conversation_id,
             "poll_timeout_secs": poll_timeout,
+            "estimated_ms": estimated_ms,
             "index": index,
         })
     elif stream_capped and not file_ids and not sediment_ids and not is_text_reply:
