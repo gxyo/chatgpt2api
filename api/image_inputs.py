@@ -50,14 +50,11 @@ def _parse_bool(value: object) -> bool | None:
 
 
 def _parse_count(value: object) -> int:
-    """解析生成数量：保持图片接口的 1 到 4 限制。"""
+    """解析生成数量；上限由路由层按设置页的 image_max_n 校验。"""
     try:
-        count = int(value or 1)
+        return int(value or 1)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail={"error": "n must be an integer"}) from exc
-    if count < 1 or count > 4:
-        raise HTTPException(status_code=400, detail={"error": "n must be between 1 and 4"})
-    return count
 
 
 # 载荷里已经显式解析的字段。其余字段（格式/帧数这类扩展参数）原样保留，

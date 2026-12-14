@@ -130,6 +130,7 @@ function normalizeConfig(config: SettingsConfig): SettingsConfig {
     image_stream_wait_secs: Number(config.image_stream_wait_secs || 40),
     image_retry_extension_secs: Math.max(0, Math.floor(Number(config.image_retry_extension_secs ?? 30))),
     image_generation_retry_count: Math.max(0, Math.floor(Number(config.image_generation_retry_count) || 0)),
+    image_max_n: Math.min(10, Math.max(1, Math.floor(Number(config.image_max_n) || 4))),
     image_account_concurrency: Number(config.image_account_concurrency || 3),
     image_quota_error_message: String(config.image_quota_error_message || ""),
     image_unsupported_response_message: String(config.image_unsupported_response_message || ""),
@@ -159,6 +160,7 @@ type SettingsStore = {
   setImageStreamWaitSecs: (value: string) => void;
   setImageRetryExtensionSecs: (value: string) => void;
   setImageGenerationRetryCount: (value: string) => void;
+  setImageMaxN: (value: string) => void;
   setImageAccountConcurrency: (value: string) => void;
   setImageQuotaErrorMessage: (value: string) => void;
   setImageUnsupportedResponseMessage: (value: string) => void;
@@ -250,6 +252,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         image_stream_wait_secs: Math.max(1, Number(config.image_stream_wait_secs) || 40),
         image_retry_extension_secs: Math.max(0, Math.floor(Number(config.image_retry_extension_secs ?? 30))),
         image_generation_retry_count: Math.max(0, Math.floor(Number(config.image_generation_retry_count) || 0)),
+        image_max_n: Math.min(10, Math.max(1, Math.floor(Number(config.image_max_n) || 4))),
         image_account_concurrency: Math.max(1, Number(config.image_account_concurrency) || 3),
         image_quota_error_message: String(config.image_quota_error_message || "").trim(),
         image_unsupported_response_message: String(config.image_unsupported_response_message || "").trim(),
@@ -317,6 +320,10 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setImageGenerationRetryCount: (value) => {
     set((state) => state.config ? { config: { ...state.config, image_generation_retry_count: value } } : {});
+  },
+
+  setImageMaxN: (value) => {
+    set((state) => state.config ? { config: { ...state.config, image_max_n: value } } : {});
   },
 
   setImageAccountConcurrency: (value) => {

@@ -25,6 +25,7 @@ export function ConfigCard() {
   const setImageStreamWaitSecs = useSettingsStore((state) => state.setImageStreamWaitSecs);
   const setImageRetryExtensionSecs = useSettingsStore((state) => state.setImageRetryExtensionSecs);
   const setImageGenerationRetryCount = useSettingsStore((state) => state.setImageGenerationRetryCount);
+  const setImageMaxN = useSettingsStore((state) => state.setImageMaxN);
   const setImageAccountConcurrency = useSettingsStore((state) => state.setImageAccountConcurrency);
   const setImageQuotaErrorMessage = useSettingsStore((state) => state.setImageQuotaErrorMessage);
   const setImageUnsupportedResponseMessage = useSettingsStore((state) => state.setImageUnsupportedResponseMessage);
@@ -120,6 +121,18 @@ export function ConfigCard() {
             />
             <p className="text-xs leading-5 text-neutral-500">
               生图失败时切换账号重新生成的次数；留空表示不重试。仅对「本次生图失败，请重试」「upstream authentication token is invalid」「当前生图任务处理超时」生效，内容违规不重试。
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label className="text-sm text-neutral-700">单次最多生成张数</label>
+            <Input
+              value={String(config?.image_max_n || "")}
+              onChange={(event) => setImageMaxN(event.target.value)}
+              placeholder="4"
+              className="h-10 rounded-xl border-neutral-200 bg-white"
+            />
+            <p className="text-xs text-neutral-500">
+              客户端请求里 n 的上限，1-10，默认 4；超过会返回 400 并记入调用日志。
             </p>
           </div>
           <div className="space-y-2">

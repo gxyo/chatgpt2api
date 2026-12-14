@@ -173,6 +173,20 @@ class StreamWaitConfigTests(unittest.TestCase):
             store.update({"image_retry_extension_secs": 0})
             self.assertEqual(store.image_retry_extension_secs, 0)
 
+    def test_image_max_n_defaults_and_clamp(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "config.json"
+            path.write_text(json.dumps({"auth-key": "test-auth"}), encoding="utf-8")
+            store = ConfigStore(path)
+
+            self.assertEqual(store.image_max_n, 4)
+            store.update({"image_max_n": 99})
+            self.assertEqual(store.image_max_n, 10)
+            store.update({"image_max_n": 0})
+            self.assertEqual(store.image_max_n, 1)
+            store.update({"image_max_n": 6})
+            self.assertEqual(store.image_max_n, 6)
+
 
 class StreamWaitCapTests(unittest.TestCase):
     def test_stream_wait_timeout_falls_back_to_poll_instead_of_failing(self):

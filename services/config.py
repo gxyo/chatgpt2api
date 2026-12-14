@@ -33,6 +33,9 @@ DEFAULT_IMAGE_RETRY_EXTENSION_SECS = 30
 MAX_IMAGE_RETRY_EXTENSION_SECS = 120
 # 生图失败后换号重新生成的次数。留空/0 = 不重试，保持原有行为。
 DEFAULT_IMAGE_GENERATION_RETRY_COUNT = 0
+# 客户端一次请求最多生成多少张（n 的上限）。默认 4；可在设置页调整，硬上限 10。
+DEFAULT_IMAGE_MAX_N = 4
+MAX_IMAGE_MAX_N = 10
 DEFAULT_IMAGE_CLEANUP_INTERVAL_DAYS = 1
 DEFAULT_IMAGE_CLEANUP_TIME = "03:00"
 IMAGE_CLEANUP_INTERVAL_CHOICES = {1, 3, 5, 7}
@@ -497,6 +500,15 @@ class ConfigStore:
         return max(0, min(MAX_IMAGE_RETRY_EXTENSION_SECS, value))
 
     @property
+    def image_max_n(self) -> int:
+        """图片接口一次请求的 n 上限；客户端超过这个值返回 400。"""
+        try:
+            value = int(self.data.get("image_max_n", DEFAULT_IMAGE_MAX_N))
+        except (TypeError, ValueError):
+            value = DEFAULT_IMAGE_MAX_N
+        return min(MAX_IMAGE_MAX_N, max(1, value))
+
+    @property
     def image_account_concurrency(self) -> int:
         try:
             return max(1, int(self.data.get("image_account_concurrency", 3)))
@@ -615,6 +627,7 @@ class ConfigStore:
         data["image_stream_wait_secs"] = self.image_stream_wait_secs
         data["image_retry_extension_secs"] = self.image_retry_extension_secs
         data["image_generation_retry_count"] = self.image_generation_retry_count
+        data["image_max_n"] = self.image_max_n
         data["image_account_concurrency"] = self.image_account_concurrency
         data["image_parallel_generation"] = self.image_parallel_generation
         data["auto_remove_invalid_accounts"] = self.auto_remove_invalid_accounts
@@ -715,6 +728,13 @@ class ConfigStore:
                     next_data.get("image_retry_extension_secs"),
                     DEFAULT_IMAGE_RETRY_EXTENSION_SECS,
                     0,
+                ),
+            )
+        if "image_max_n" in next_data:
+            next_data["image_max_n"] = min(
+                MAX_IMAGE_MAX_N,
+                _normalize_positive_int(
+                    next_data.get("image_max_n"), DEFAULT_IMAGE_MAX_N, 1,
                 ),
             )
         if "default_upstream_model_name" in next_data:

@@ -114,6 +114,8 @@ export type SettingsConfig = {
   /** 换号重试时最多额外续的预算（秒），整个请求只续一次；0 表示不续。 */
   image_retry_extension_secs?: number | string;
   image_generation_retry_count?: number | string;
+  /** 单次请求最多生成多少张（客户端 n 的上限），1-10。 */
+  image_max_n?: number | string;
   image_account_concurrency?: number | string;
   image_quota_error_message?: string;
   /** 上游返回应用/文本响应、没有图片时给用户看的文案；留空用内置文案。 */

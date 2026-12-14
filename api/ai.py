@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_identity, resolve_image_base_url
+from services.config import config
 from services.content_filter import request_shape, request_text
 from services.editable_file_task_service import editable_file_task_service
 from services.log_service import LoggedCall, image_input_detail, image_request_detail
@@ -28,7 +29,9 @@ class ImageGenerationRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     prompt: str = Field(..., min_length=1)
     model: str = "gpt-image-2"
-    n: int = Field(default=1, ge=1, le=4)
+    # n 的上限由设置页的 image_max_n 决定，不再写死在 Pydantic 里：
+    # 写死会导致超限请求在进路由前就 422，业务日志完全看不到。
+    n: int = 1
     size: str | None = None
     quality: str = "auto"
     response_format: str = "b64_json"
@@ -73,6 +76,28 @@ class EditableFileTaskRequest(BaseModel):
     client_task_id: str | None = None
 
 
+def _validate_image_n(n: object) -> int:
+    """校验图片数量 n；上限来自设置页的 image_max_n。"""
+    try:
+        count = int(n)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"error": "n must be an integer"}) from exc
+    limit = config.image_max_n
+    if count < 1 or count > limit:
+        raise HTTPException(status_code=400, detail={"error": f"n must be between 1 and {limit}"})
+    return count
+
+
+def _log_call_failure(call: LoggedCall, exc: HTTPException) -> None:
+    """把路由内主动抛出的 4xx 也写进调用日志；日志失败不能影响响应。"""
+    detail = exc.detail
+    error = detail.get("error") if isinstance(detail, dict) else str(detail)
+    try:
+        call.log_failure(exc, error=str(error or detail))
+    except Exception:
+        pass
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
 
@@ -98,6 +123,11 @@ def create_router() -> APIRouter:
         payload["base_url"] = resolve_image_base_url(request)
         call = LoggedCall(identity, "/v1/images/generations", body.model, "文生图", request_text=body.prompt,
                           extra_detail=image_request_detail(payload))
+        try:
+            payload["n"] = _validate_image_n(body.n)
+        except HTTPException as exc:
+            _log_call_failure(call, exc)
+            raise
         return await call.run(openai_v1_image_generations.handle, payload)
 
     @router.post("/v1/images/edits")
@@ -106,13 +136,23 @@ def create_router() -> APIRouter:
             authorization: str | None = Header(default=None),
     ):
         identity = require_identity(authorization)
-        payload, image_sources, mask_sources, extra_params = await parse_image_edit_request(request)
+        try:
+            payload, image_sources, mask_sources, extra_params = await parse_image_edit_request(request)
+        except HTTPException as exc:
+            # 解析失败（JSON/表单字段不合法）也要留一条调用日志。
+            _log_call_failure(LoggedCall(identity, "/v1/images/edits", "", "图生图"), exc)
+            raise
         # 扩展参数（GIF 格式/帧数等）一并透传给 handler，并随入参落日志。
         payload.update(extra_params)
         prompt = str(payload["prompt"])
         model = str(payload["model"])
         call = LoggedCall(identity, "/v1/images/edits", model, "图生图", request_text=prompt,
                           extra_detail=image_request_detail(payload))
+        try:
+            payload["n"] = _validate_image_n(payload.get("n"))
+        except HTTPException as exc:
+            _log_call_failure(call, exc)
+            raise
         payload["images"] = await read_image_sources(image_sources)
         if mask_sources:
             payload["mask"] = await read_image_sources(mask_sources)
