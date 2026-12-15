@@ -133,9 +133,9 @@ IMAGE_POLL_TIMEOUT_MESSAGE = "当前生图任务处理超时，请稍后重试"
 # 再报成生图超时。
 IMAGE_DOWNLOAD_AUTH_MESSAGE = "图片已生成，但当前账号授权已失效，请稍后重试"
 IMAGE_DOWNLOAD_AUTH_CODE = "token_revoked"
-# 转向轮询时给下载/落盘留的余量：轮询本身可以花到剩余预算，但别把最后几秒
-# 也等没了，否则图找到了却下载不了。
-POLL_DOWNLOAD_RESERVE_SECS = 15.0
+# 转向轮询时给下载/落盘留的余量：轮询本身可以花到接近剩余预算；轮询一旦拿到
+# 图片 id，resolve_conversation_image_urls 会补 45s 取图宽限，这里只留一点收尾余量。
+POLL_DOWNLOAD_RESERVE_SECS = 5.0
 # 换号重试最多额外续几次预算。只续一次，避免慢生成被反复放大成几分钟。
 MAX_BUDGET_EXTENSIONS = 1
 # 便宜重试（换号/握手失败，几秒内能走完）的最低剩余预算。完整重生成（轮询

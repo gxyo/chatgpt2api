@@ -4,6 +4,7 @@ import mimetypes
 import os
 import random
 import re
+import threading
 import time
 
 import urllib.error
@@ -206,6 +207,25 @@ IMAGE_POLL_SETTLE_SECS = 2.0
 # SSE 刚关闭时文件/附件往往还没落盘，一次解析失败不代表没出图；等这么久仍拿不到
 # 就按原逻辑返回（通常是模型只回了正文），避免把请求拖到整体超时。
 RESOLVE_FALLBACK_POLL_SECS = 30.0
+# 轮询拿到图片 id 后的取图宽限：轮询可以花到接近请求 deadline，拿到 id 后
+# 把 backend.deadline 往后延一段，让解析下载地址/下载字节不被预算截断。
+POLL_RESULT_FETCH_GRACE_SECS = 45.0
+
+
+def _close_response_async(response: Any) -> None:
+    """后台关闭流式响应。
+
+    curl_cffi 的 `Response.close()` 会 `stream_task.result()` 等后台读流线程退出；
+    上游慢流/静默时这个等待可能十几秒。SSE 被截断或超时后不能让主流程干等它，
+    放到后台线程收尾，主流程立刻去轮询对话结果。
+    """
+    def _close() -> None:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    threading.Thread(target=_close, name="sse-close", daemon=True).start()
 IMAGE_POLL_FAST_FAIL_STATUS_CODES = {502, 503, 504}
 IMAGE_POLL_FAST_FAIL_CONSECUTIVE_ERRORS = 2
 CODEX_RESPONSES_INSTRUCTIONS = (
@@ -1258,6 +1278,48 @@ class OpenAIBackendAPI:
             "width": width,
             "height": height,
         }
+
+    def _upload_reference_images(self, images: list[str]) -> list[Dict[str, Any]]:
+        """上传参考图；多张时并行上传，按原顺序返回。
+
+        同一账号、同一个请求里的多张参考图以前串行传，慢路由上 5 张要十几秒；
+        并行后总耗时约等于最慢的一张。curl_cffi 建议每个线程独立 Session，
+        因此除第一张用当前 backend 外，其余用同账号、同指纹、同 deadline 的
+        临时 backend 上传（不额外消耗账号/额度）。
+        """
+        if not images:
+            return []
+        if len(images) == 1:
+            return [self._upload_image(images[0], "image_1.png")]
+        results: dict[int, Dict[str, Any]] = {}
+        errors: dict[int, BaseException] = {}
+
+        def _upload_one(index: int, image: str) -> None:
+            try:
+                if index == 0:
+                    uploader = self
+                else:
+                    uploader = OpenAIBackendAPI(
+                        access_token=self.access_token, deadline=self.deadline,
+                    )
+                    uploader.trace_id = self.trace_id
+                results[index] = uploader._upload_image(image, f"image_{index + 1}.png")
+            except BaseException as exc:  # noqa: BLE001 - 交给主线程按顺序抛出
+                errors[index] = exc
+
+        with ThreadPoolExecutor(max_workers=min(len(images), 4)) as executor:
+            futures = [
+                executor.submit(_upload_one, index, image)
+                for index, image in enumerate(images)
+            ]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception:
+                    pass
+        if errors:
+            raise errors[min(errors)]
+        return [results[index] for index in range(len(images))]
 
     def _start_image_generation(
             self,
@@ -3055,6 +3117,14 @@ class OpenAIBackendAPI:
                 })
                 file_ids.extend(item for item in polled_file_ids if item and item not in file_ids)
                 sediment_ids.extend(item for item in polled_sediment_ids if item and item not in sediment_ids)
+                if polled_file_ids or polled_sediment_ids:
+                    # 轮询拿到图片 id 了：和 SSE 直接给 id 一样，给解析地址/下载留宽限，
+                    # 否则轮询用满剩余预算后会被请求 deadline 卡在取图这一步。
+                    deadline = getattr(self, "deadline", None)
+                    if deadline is not None:
+                        self.deadline = max(
+                            float(deadline), time.monotonic() + POLL_RESULT_FETCH_GRACE_SECS,
+                        )
         urls = self._resolve_image_urls(conversation_id, file_ids, sediment_ids)
         diagnostics["resolve_url_count"] = len(urls)
         diagnostics["resolve_outcome"] = "resolved" if urls else "empty"
@@ -3238,7 +3308,7 @@ class OpenAIBackendAPI:
         # 这里拿到的已经是 build_image_prompt 处理过的 prompt（带尺寸/质量提示）。
         self.image_prompt_sent = prompt
         self._report_progress("uploading")
-        references = [self._upload_image(image, f"image_{idx}.png") for idx, image in enumerate(images, start=1)]
+        references = self._upload_reference_images(images)
         self._report_progress("bootstrapping")
         self._bootstrap()
         response = None
@@ -3345,11 +3415,17 @@ class OpenAIBackendAPI:
                     raise ImageStreamWaitTimeout("image stream wait exceeded")
 
             yield from iter_sse_payloads(response, on_line=_check_stream_line)
-        finally:
-            # 主链路 SSE 读到这儿结束，后面就是轮询了：两段耗时分开记，才看得出
-            # 时间是被「上游出图」吃掉的还是被「轮询」吃掉的。
+        except BaseException:
+            # 截断/超时：close() 会等后台读流线程退出（慢流时可能拖十几秒），
+            # 放后台收尾，主流程立刻进入轮询。
             self.mark_image_phase("stream_done")
-            response.close()
+            _close_response_async(response)
+            raise
+        # 正常读完：后台读流线程已经结束，同步 close 立即返回。
+        # 主链路 SSE 到这儿结束，后面就是轮询了：两段耗时分开记，才看得出
+        # 时间是被「上游出图」吃掉的还是被「轮询」吃掉的。
+        self.mark_image_phase("stream_done")
+        response.close()
 
     def _bootstrap(self) -> None:
         """预热首页，并提取 PoW 相关脚本引用。"""
