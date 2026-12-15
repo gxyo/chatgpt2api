@@ -71,7 +71,7 @@ _STATUSES = (
 # v6 起快照多存一份「最近已消费的日志 id」，日志尾部被改写（清理、删日志、整份替换）
 # 后仍能精确对齐游标；v5 及更早的游标在这种改写后会直接跳到文件末尾，把当天的请求
 # 整段漏掉，因此升级到 v6 时按现存日志重算一次今天。
-SNAPSHOT_VERSION = 6
+SNAPSHOT_VERSION = 7
 # 记多少个最近消费过的日志 id 用于重写后的游标对齐：按 id 而不是行号定位，日志中间
 # 删行、尾部删行都能找回。2000 条足够覆盖日志页一次批量删除（最多 200 条/页）若干轮。
 RECENT_ID_LIMIT = 2000
@@ -471,7 +471,7 @@ class ImageStatsService:
         # v1/v2 都缺收入字段，按迁移这一刻的定价补一次（之后调价不再回改）。
         # v1~v4 的调用方式桶可能缺 images，升级时按成功请求占比分摊一次；
         # 有成功请求却没有图片数的历史桶按成功次数估算图片数。
-        if version not in (1, 2, 3, 4, 5, SNAPSHOT_VERSION):
+        if version not in (1, 2, 3, 4, 5, 6, SNAPSHOT_VERSION):
             return
         hours = snapshot.get("hours")
         if not isinstance(hours, dict):
@@ -557,8 +557,36 @@ class ImageStatsService:
             return
         self._last_save = now
 
+    def _read_line_ending_at(self, offset: int) -> bytes:
+        """读取 [0, offset) 最后一行（以 offset 前的换行结尾）；读不到返回空。"""
+        if offset <= 1:
+            return b""
+        try:
+            with self.path.open("rb") as handle:
+                # offset 前的最后一行以换行结束；从 offset-1 往前找上一行的换行。
+                pos = offset - 1
+                while pos > 0:
+                    step = min(8192, pos)
+                    pos -= step
+                    handle.seek(pos)
+                    chunk = handle.read(step)
+                    idx = chunk.rfind(b"\n")
+                    if idx >= 0:
+                        start = pos + idx + 1
+                        handle.seek(start)
+                        return handle.read(offset - start)
+                handle.seek(0)
+                return handle.read(offset)
+        except OSError:
+            return b""
+
     def _anchor_matches(self) -> bool:
-        """确认 [offset-len(anchor), offset) 这段仍是上次读到的内容。"""
+        """确认 [offset-len(anchor), offset) 仍是上次读到的内容。
+
+        64 字节尾部本身可能高度重复（同一模型的调用日志结尾完全一样），
+        仅比对字节会在文件被整段替换后误判命中、把中间的日志跳过。快照带
+        recent_ids 时再核对「offset 前那一行的 id 确实是已消费过的」。
+        """
         if not self._anchor:
             return self._offset == 0
         start = self._offset - len(self._anchor)
@@ -567,9 +595,17 @@ class ImageStatsService:
         try:
             with self.path.open("rb") as handle:
                 handle.seek(start)
-                return handle.read(len(self._anchor)) == self._anchor
+                if handle.read(len(self._anchor)) != self._anchor:
+                    return False
         except OSError:
             return False
+        if not self._recent_ids:
+            return True
+        last_line = self._read_line_ending_at(self._offset)
+        if not last_line:
+            return False
+        identity = _line_identity(last_line.decode("utf-8", errors="replace").rstrip("\r\n"))
+        return identity in set(self._recent_ids)
 
     def _resync(self) -> bool:
         """文件被改写后重新对齐游标，已计入的聚合不回退。
@@ -590,18 +626,27 @@ class ImageStatsService:
             data = self.path.read_bytes()
         except OSError:
             return False
-        if self._anchor:
-            # 取最靠后的一处：万一这段字节在文件里出现过多次，靠后的那个才不会重复计数。
-            found = data.rfind(self._anchor)
-            if found >= 0:
-                self._offset = found + len(self._anchor)
-                self._anchor = data[max(0, self._offset - self._ANCHOR_BYTES) : self._offset]
-                return True
         aligned = self._align_by_recent_ids(data)
         if aligned is not None:
             self._offset = aligned
             self._anchor = data[max(0, self._offset - self._ANCHOR_BYTES) : self._offset]
             return True
+        if self._recent_ids:
+            # 最近已消费的一批日志 id 一条都不在文件里：旧内容已被整体清理/替换，
+            # 剩下的每一行都还没计入。此时不能用 64 字节尾部锚点去 rfind——调用
+            # 日志的结尾高度重复（例如同一模型的 upstream_model_slug 尾巴），
+            # rfind 会命中后面某条未消费的日志，把中间整段悄悄跳过（线上表现为
+            # 清理后当天统计只剩最后一条）。
+            self._offset = 0
+            self._anchor = b""
+            return False
+        if self._anchor:
+            # 旧快照没有 recent_ids 时才退回字节锚点，且要求它在文件里唯一出现。
+            found = data.rfind(self._anchor)
+            if found >= 0 and data.find(self._anchor) == found:
+                self._offset = found + len(self._anchor)
+                self._anchor = data[max(0, self._offset - self._ANCHOR_BYTES) : self._offset]
+                return True
         self._offset = 0
         self._anchor = b""
         return False

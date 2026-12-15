@@ -128,6 +128,18 @@ class LogServiceCleanupTests(unittest.TestCase):
             self.assertEqual(result["removed"], 1)
             self.assertIn("{ not json", service.path.read_text(encoding="utf-8"))
 
+    def test_cleanup_drops_nul_corrupted_lines(self):
+        """之前非原子重写留下的 NUL 损坏行应被清理掉，正常行保持原样。"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            service = self.make_service(tmp_dir, [log_line("2026-09-29 10:00:00")])
+            good = service.path.read_text(encoding="utf-8")
+            service.path.write_bytes(b"\x00" * 64 + good.encode("utf-8") + good.encode("utf-8"))
+
+            result = service.cleanup_before("2026-09-28")
+
+            self.assertEqual(result["removed"], 1)
+            self.assertEqual(service.path.read_text(encoding="utf-8"), good)
+
     def test_cleanup_preserves_the_original_bytes_of_kept_lines(self):
         """保留的行必须原样写回：统计服务靠比对字节来推进增量游标。"""
         with tempfile.TemporaryDirectory() as tmp_dir:

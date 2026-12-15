@@ -490,6 +490,45 @@ class LogCleanupCompatibilityTests(unittest.TestCase):
         self.assertEqual(after["series"][14]["requests"], 1)
 
 
+class RepeatedAnchorResyncTests(unittest.TestCase):
+    """清理把已消费日志整段删掉后，不能用重复的 64 字节尾巴把游标 rfind 到末尾。"""
+
+    TAIL = "stream_model_slug\":\"gpt-6\",\"upstream_model_requested\":\"gpt-6\"}}"
+
+    @classmethod
+    def custom_line(cls, time_text: str) -> str:
+        return json.dumps({
+            "id": f"id-{time_text}",
+            "time": time_text,
+            "type": "call",
+            "summary": "调用",
+            "detail": {
+                "endpoint": "/v1/images/generations",
+                "status": "success",
+                "duration_ms": 100,
+                "ended_at": time_text,
+                "tail": cls.TAIL,
+            },
+        }, ensure_ascii=False, separators=(",", ":"))
+
+    def test_cleanup_removing_all_consumed_lines_counts_everything_left(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "logs.jsonl"
+            old_line = self.custom_line("2026-09-27 10:00:00")
+            path.write_text(old_line + "\n", encoding="utf-8")
+            service = ImageStatsService(path)
+            service.summary("2026-09-27", "2026-09-27")
+
+            # 模拟按保留期清理：旧日志（含最后一条已消费日志）全被删掉，
+            # 剩下 5 条新日志，每一条的结尾 64 字节都和旧锚点相同。
+            fresh = [self.custom_line(f"2026-09-28 09:0{minute}:00") for minute in range(5)]
+            path.write_text("\n".join(fresh) + "\n", encoding="utf-8")
+            result = service.summary("2026-09-28", "2026-09-28")
+
+        self.assertEqual(result["totals"]["requests"], 5)
+        self.assertEqual(result["series"][9]["requests"], 5)
+
+
 class SnapshotTodayRepairTests(unittest.TestCase):
     """v5 及更早的快照：游标可能因日志改写跳到末尾，升级时按现存日志重算今天。"""
 

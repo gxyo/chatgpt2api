@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import itertools
+import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +54,9 @@ class LogService:
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 追加日志与整文件重写（清理/删除）串行化：以前清理用 write_text 原地
+        # 截断重写，和并发请求的追加撞在一起会把文件写出 NUL 空洞甚至丢日志。
+        self._write_lock = threading.Lock()
 
     @staticmethod
     def _legacy_id(raw_line: str, line_number: int) -> str:
@@ -126,8 +131,17 @@ class LogService:
             "summary": summary,
             "detail": detail or data,
         }
-        with self.path.open("a", encoding="utf-8") as file:
+        with self._write_lock, self.path.open("a", encoding="utf-8") as file:
             file.write(self._serialize_item(item) + "\n")
+
+    def _write_lines_atomic(self, lines: list[str]) -> None:
+        """整文件重写：先写同目录临时文件再原子替换，避免原地截断留下半截文件。"""
+        content = "\n".join(lines)
+        if content:
+            content += "\n"
+        temp_path = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        temp_path.write_text(content, encoding="utf-8")
+        os.replace(temp_path, self.path)
 
     def list(self, type: str = "", status: str = "", retried: str = "",
              start_date: str = "", end_date: str = "",
@@ -269,48 +283,49 @@ class LogService:
         today = include_today_before[:10] if include_today_before else ""
         kept_lines: list[str] = []
         removed = 0
-        for line_number, raw_line in enumerate(self.path.read_text(encoding="utf-8").splitlines()):
-            item = self._parse_line(raw_line, line_number)
-            day = self._log_day(item) if item is not None else ""
-            time_text = str(item.get("time") or "") if item is not None else ""
-            item_type = str(item.get("type") or "") if item is not None else ""
-            matches_type = (not log_type or item_type == log_type) and item_type not in exclude_types
-            # 解析不出来的行一律留着：宁可少删几条，也不要把读不懂的内容丢掉。
-            remove = matches_type and bool(day) and (
-                day < cutoff_day
-                or (bool(today) and day == today and time_text <= include_today_before)
-            )
-            if remove:
-                removed += 1
-                continue
-            kept_lines.append(raw_line)
-        if removed:
-            content = "\n".join(kept_lines)
-            if content:
-                content += "\n"
-            self.path.write_text(content, encoding="utf-8")
+        with self._write_lock:
+            for line_number, raw_line in enumerate(self.path.read_text(encoding="utf-8").splitlines()):
+                if "\x00" in raw_line:
+                    # 非原子重写可能留下的损坏行（NUL 前缀/空洞），顺手清掉。
+                    removed += 1
+                    continue
+                item = self._parse_line(raw_line, line_number)
+                day = self._log_day(item) if item is not None else ""
+                time_text = str(item.get("time") or "") if item is not None else ""
+                item_type = str(item.get("type") or "") if item is not None else ""
+                matches_type = (not log_type or item_type == log_type) and item_type not in exclude_types
+                # 解析不出来的行一律留着：宁可少删几条，也不要把读不懂的内容丢掉。
+                remove = matches_type and bool(day) and (
+                    day < cutoff_day
+                    or (bool(today) and day == today and time_text <= include_today_before)
+                )
+                if remove:
+                    removed += 1
+                    continue
+                kept_lines.append(raw_line)
+            if removed:
+                self._write_lines_atomic(kept_lines)
         return {"removed": removed, "kept": len(kept_lines)}
 
     def delete(self, ids: list[str]) -> dict[str, int]:
         target_ids = {str(item or "").strip() for item in ids if str(item or "").strip()}
         if not self.path.exists() or not target_ids:
             return {"removed": 0}
-        lines = self.path.read_text(encoding="utf-8").splitlines()
-        kept_lines: list[str] = []
-        removed = 0
-        for line_number, raw_line in enumerate(lines):
-            item = self._parse_line(raw_line, line_number)
-            if item is None:
-                kept_lines.append(raw_line)
-                continue
-            if str(item.get("id") or "") in target_ids:
-                removed += 1
-                continue
-            kept_lines.append(self._serialize_item(item))
-        content = "\n".join(kept_lines)
-        if content:
-            content += "\n"
-        self.path.write_text(content, encoding="utf-8")
+        with self._write_lock:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+            kept_lines: list[str] = []
+            removed = 0
+            for line_number, raw_line in enumerate(lines):
+                item = self._parse_line(raw_line, line_number)
+                if item is None:
+                    kept_lines.append(raw_line)
+                    continue
+                if str(item.get("id") or "") in target_ids:
+                    removed += 1
+                    continue
+                kept_lines.append(self._serialize_item(item))
+            if removed:
+                self._write_lines_atomic(kept_lines)
         return {"removed": removed}
 
 
